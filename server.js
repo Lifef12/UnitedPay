@@ -1,1938 +1,1535 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
+const path = require('path');
+
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// async route errors must never leave a page hanging (Express 4 does not catch them by itself)
-['get', 'post'].forEach(function (m) {
-    const orig = app[m].bind(app);
-    app[m] = function (path) {
-        const handlers = Array.prototype.slice.call(arguments, 1);
-        if (!handlers.length) return orig(path);          // app.get('setting')
-        return orig.apply(null, [path].concat(handlers.map(function (h) {
-            if (typeof h !== 'function' || h.constructor.name !== 'AsyncFunction') return h;
-            return function (req, res, next) {
-                return h(req, res, next).catch(function (err) {
-                    console.log('Route error', req.method, req.path, err);
-                    if (res.headersSent) return;
-                    if (req.path.indexOf('/api/') === 0 || req.method !== 'GET') {
-                        res.status(500).json({ success: false, message: 'Server error. Please try again.' });
-                    } else {
-                        res.status(500).send('Server error. Please refresh in a few seconds.');
-                    }
-                });
-            };
-        })));
-    };
-});
-
-// ================== SETTINGS ==================
 const BOT_TOKEN = process.env.BOT_TOKEN;
-const ADMIN_ID = String(process.env.ADMIN_ID || "7482625921").trim();
+const ADMIN_ID = String(process.env.ADMIN_ID || '');
 const MONGO_URI = process.env.MONGO_URI || process.env.MONGODB_URI;
-
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME || "admin";
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
-const VERCEL_APP_URL = process.env.VERCEL_APP_URL || "https://lite-core-0r7t.vercel.app/";
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '');
+const COINGECKO_API_KEY = process.env.COINGECKO_API_KEY || '';
+const CRYPTOCOMPARE_API_KEY = process.env.CRYPTOCOMPARE_API_KEY || '';
 
-const MIN_WITHDRAW_TRX = 1;
-
-if (!BOT_TOKEN) console.error('❌ BOT_TOKEN environment variable missing!');
-if (!ADMIN_PASSWORD) console.error('❌ ADMIN_PASSWORD environment variable missing! Admin login disabled.');
-if (!MONGO_URI) console.error('❌ MONGO_URI environment variable missing!');
-
-// ================== HELPERS ==================
-function esc(s) {
-    return String(s === undefined || s === null ? '' : s)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-function validId(id) { return /^\d{1,20}$/.test(String(id || '')); }
-
-// ================== SIMPLE USER ID (no Telegram signature check) ==================
-// userId comes from the app (body / url). Website security is handled only in the frontend (Access Denied screen).
-function requireTg(req, res, next) {
-    const uid = String((req.body && req.body.userId) || (req.params && req.params.userId) || (req.query && req.query.userId) || '');
-    if (!validId(uid)) return res.status(400).json({ success: false, message: 'Invalid user id' });
-    req.tgId = uid;
-    const nm = req.body && req.body.username;
-    req.tgName = nm && String(nm).length < 80 ? String(nm) : 'User';
-    next();
+if (!BOT_TOKEN || !MONGO_URI || !ADMIN_USERNAME || !ADMIN_PASSWORD || !ADMIN_ID) {
+    console.error('❌ Missing env: BOT_TOKEN, MONGO_URI, ADMIN_USERNAME, ADMIN_PASSWORD, ADMIN_ID required.');
+    process.exit(1);
 }
 
-// ================== MINING RULES ==================
-// VALUE is in USD (1 GHS = $1 plan, earns $0.30 per day), but everything the user SEES and COLLECTS is TRX.
-// Mining speed in TRX = USD speed / live TRX price. Mined TRX is locked in TRX at the moment it is settled,
-// so later price moves never change what was already mined.
-const PLAN_DURATION_MS = 10 * 24 * 60 * 60 * 1000;
-const PAID_RATE_PER_GHS_USD = 0.30;    // $0.30 per GHS per day
-const FREE_DAILY_USD = 0.01;           // free mining: $0.01 per day
+const WEBHOOK_SECRET = crypto.createHash('sha256').update('wh' + BOT_TOKEN).digest('hex').slice(0, 32);
 
-// ================== MULTI-COIN LIVE PRICES ==================
-const STABLE = new Set(['USDT', 'USDC', 'BUSD', 'DAI', 'TUSD', 'FDUSD']);
-const COIN_ALIASES = {
-    TRON: 'TRX', LITECOIN: 'LTC', BITCOIN: 'BTC', ETHEREUM: 'ETH', DOGECOIN: 'DOGE',
-    SOLANA: 'SOL', RIPPLE: 'XRP', TETHER: 'USDT', BINANCE: 'BNB', TONCOIN: 'TON', GRAM: 'TON',
-    CARDANO: 'ADA', POLKADOT: 'DOT', AVALANCHE: 'AVAX', CHAINLINK: 'LINK', STELLAR: 'XLM'
+// =====================================================
+// $CAT COIN - PRICING MODEL
+//  - 1 $CAT = 1 BabyDoge ki live USD price (screen par price show nahi hoti).
+//  - Sab rewards (tap, task, ad, referral, join, check-in) BabyDoge amounts hain => $CAT me 1:1 credit (price ki zaroorat nahi).
+//  - Convert: coinAmount = CAT x BabyDogeUSD / coinUSD  (USDT / SHIB / BABYDOGE)  -> server apni live price se.
+//  - Minimum withdraw: 60,000,000 BabyDoge ki USD value, har coin me BabyDoge live price se.
+//  - Har coin ka balance alag hai (zex(=CAT), usdt, shib, babydoge). Withdraw usi coin ke balance se hota hai.
+//  - NOTE: internal key 'zex' ka matlab ab $CAT hai (database/API compatibility ke liye naam same rakha).
+// =====================================================
+const BOT_USERNAME = 'CatCoinAirdropTG_Bot';
+const COIN = '$CAT';
+
+// Balance database me INTEGER micro-units me (1 coin = 1,000,000) taake float ki galti na ho.
+const U = 1e6;
+const toMicro = x => Math.round(Number(x) * U);
+const fromMicro = m => Math.round(Number(m) || 0) / U;
+
+const COINS = {
+    zex: { sym: '$CAT', dp: 2 },
+    usdt: { sym: 'USDT', dp: 6, net: 'BEP-20 (BSC)' },
+    shib: { sym: 'SHIB', dp: 2, net: 'BEP-20 (BSC)' },
+    babydoge: { sym: 'BabyDoge', dp: 0, net: 'BEP-20 (BSC)' }
 };
-const NETWORK_TOKENS = new Set(['BEP', 'TRC', 'ERC', 'BSC', 'POLYGON']);
-const COINGECKO_IDS = {
-    TRX: 'tron', LTC: 'litecoin', BTC: 'bitcoin', ETH: 'ethereum', BNB: 'binancecoin',
-    DOGE: 'dogecoin', SOL: 'solana', XRP: 'ripple', TON: 'the-open-network',
-    MATIC: 'matic-network', ADA: 'cardano', DOT: 'polkadot', BCH: 'bitcoin-cash',
-    AVAX: 'avalanche-2', LINK: 'chainlink', SHIB: 'shiba-inu', XLM: 'stellar',
-    ATOM: 'cosmos', NEAR: 'near', APT: 'aptos', PEPE: 'pepe'
+const WD_COINS = ['usdt', 'shib', 'babydoge'];
+const balField = c => (c === 'zex' ? 'balance' : 'bal.' + c);
+const getBal = (u, c) => (c === 'zex' ? Number(u.balance) : Number(u.bal && u.bal[c])) || 0;
+const fmtC = (m, c) => (Number(m) / U).toLocaleString('en-US', { maximumFractionDigits: (COINS[c] || COINS.zex).dp });
+const fmtD = m => fmtC(m, 'zex');
+const floorDp = (n, d) => { const f = Math.pow(10, d); return Math.floor((Number(n) || 0) * f + 1e-9) / f; };
+const ceilDp = (n, d) => { const f = Math.pow(10, d); return Math.ceil((Number(n) || 0) * f - 1e-9) / f; };
+
+// Rewards (BabyDoge amount = $CAT amount, 1:1)
+const TASK_REWARD = 5e6 * U;         // 5M per task
+const REF_BONUS = 10e6 * U;          // 10M per verified referral
+const JOIN_BONUS = 0.5e6 * U;        // 500K joining bonus (pehli baar verify par)
+const MIN_WITHDRAW_BD = 60e6;        // 60M BabyDoge (USD value har coin me convert hoti hai)
+const CHECKIN_ZEX = [50000, 75000, 100000, 125000, 150000, 200000, 300000].map(x => x * U);   // 7 din = 1,000,000
+
+// ---------- WATCH ADS (Monetag baad me lagega; flow server par ready hai) ----------
+const AD_REWARD = 1e6 * U;             // 1M $CAT per ad
+const AD_MIN_WATCH_MS = 15 * 1000;     // Open ke baad itna time guzarna lazmi
+const AD_TOKEN_TTL_MS = 10 * 60 * 1000;
+const MIN_REFS = 4;                    // withdraw ke liye kam az kam itne VERIFIED referrals
+const MIN_ADS = 4;                     // withdraw ke liye kam az kam itne Watch-Ads
+
+// ---------- TAP SYSTEM (frontend constants se match) ----------
+const TAP_TARGET = 30;
+const ROUNDS_PER_DAY = 10;
+const ROUND_REWARD = 0.1e6 * U;        // 100K per line (10 lines = 1M / din)
+const COOLDOWN = 0;
+const MAX_TPS = 14;
+
+const YT_CLAIM_DELAY = 10 * 1000;
+
+// ---------- CHANNELS ----------
+const CHANNEL_UPDATES = { id: '@updatechanneluta', name: 'Official Updates Channel', url: 'https://t.me/updatechanneluta' };
+// Start verification: dono join karna lazmi (YouTube verify nahi hota)
+const CHANNEL_PAYMENTS = { id: '@freeappsairdrops', name: 'Payments Channel', url: 'https://t.me/freeappsairdrops' };
+const VERIFY_CHANNELS = [CHANNEL_UPDATES, CHANNEL_PAYMENTS];
+
+// Withdraw posts is group me jayengi. Bot ko is group/channel me ADMIN banana zaroori hai.
+const PAYMENT_GROUP = { id: '@freeappsairdrops', url: 'https://t.me/freeappsairdrops' };
+const POST_ON_REQUEST = true;    // true = withdraw request karte hi group me post | false = sirf paid hone par
+
+const TG_TASKS = {
+    tg2: { id: '@cryptotech16', name: 'Telegram Task Channel', url: 'https://t.me/cryptotech16' }
 };
+const YT_TASKS = ['yt1', 'yt2'];
 
-// "TRX (TRC-20)" -> TRX, "LTC (Litecoin)" -> LTC, "USDT (BEP-20)" / "BEP-20" -> USDT
-function parseCoinSymbol(coin) {
-    const s = String(coin || '').toUpperCase().trim();
-    const tokens = s.match(/[A-Z0-9]+/g) || [];
-    const isKnown = t => STABLE.has(t) || !!COINGECKO_IDS[t];
-    // checks every word: "Solana (SOL)" -> SOL, "LTC (Litecoin)" -> LTC, "USDT (BEP-20)" -> USDT
-    for (const t of tokens) {
-        if (NETWORK_TOKENS.has(t)) continue;
-        const a = COIN_ALIASES[t] || t;
-        if (isKnown(a)) return a;
+// Welcome image (DIRECT link). Env WELCOME_IMG se badal sakte ho. '' = sirf text.
+const WELCOME_IMG = process.env.WELCOME_IMG !== undefined
+    ? process.env.WELCOME_IMG
+    : 'https://i.ibb.co/MxgRYNdb/file-000000005638820b9fa51ec564b6d610.png';
+
+const WELCOME_TEXT = 'Hello, welcome to <b>$CAT COIN</b>! 🚀 Get ready for an exciting earning experience!\n\n' +
+    'Join us, tap the coin, complete daily challenges, watch ads and invite your friends to earn $CAT! ' +
+    'Convert your $CAT to USDT, SHIB or BabyDoge and withdraw.\n\n' +
+    '🔥 <b>Let\'s earn with $CAT COIN!</b>';
+
+// ---------- DATABASE ----------
+// FRESH START: MONGO_URI me NAYA database name do (e.g. .../catcoin) to sab data 0 se start hoga.
+async function connectDB() {
+    try {
+        await mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 15000 });
+        console.log('✅ MongoDB connected');
+    } catch (err) {
+        console.error('❌ MongoDB error:', err.message, '- retrying in 10s');
+        setTimeout(connectDB, 10000);
     }
-    if (tokens.length && NETWORK_TOKENS.has(tokens[0])) return 'USDT';
-    const first = tokens[0] || 'TRX';
-    return COIN_ALIASES[first] || first;
 }
+connectDB();
+const dbReady = () => mongoose.connection.readyState === 1;
 
-function coinDecimals(sym) {
-    if (STABLE.has(sym)) return 2;
-    if (sym === 'BTC' || sym === 'ETH' || sym === 'BCH' || sym === 'BNB') return 8;
-    return 6;
-}
-function roundCoin(n, sym) { return Number(Number(n).toFixed(coinDecimals(sym))); }
-function fmtCoin(n, sym) {
-    let s = Number(n).toFixed(coinDecimals(sym));
-    if (s.includes('.')) {
-        s = s.replace(/0+$/, '');
-        const parts = s.split('.');
-        s = parts[0] + '.' + (parts[1] || '').padEnd(2, '0');
-    }
-    return s;
-}
-
-const priceCache = {};
-const priceInflight = {};
-const PRICE_FRESH_MS = 20 * 1000;          // reuse a price for 20 seconds
-const PRICE_STALE_MS = 15 * 60 * 1000;     // if every source is down, last good price is OK for 15 minutes
-
-async function getJson(url) {
-    const r = await fetch(url, {
-        signal: AbortSignal.timeout(4500),
-        headers: { 'accept': 'application/json', 'user-agent': 'Mozilla/5.0 (compatible; TronRichBot/1.0)' }
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.json();
-}
-
-// Many independent sources: some exchanges block certain hosting regions (e.g. Binance on US servers),
-// so we ask all of them at once and use the median of whatever answers.
-const PRICE_SOURCES = [
-    { name: 'binance',        get: async s => parseFloat((await getJson(`https://api.binance.com/api/v3/ticker/price?symbol=${s}USDT`)).price) },
-    { name: 'binance-vision', get: async s => parseFloat((await getJson(`https://data-api.binance.vision/api/v3/ticker/price?symbol=${s}USDT`)).price) },
-    { name: 'coinbase',       get: async s => parseFloat((await getJson(`https://api.coinbase.com/v2/prices/${s}-USD/spot`)).data.amount) },
-    { name: 'kraken',         get: async s => {
-        const pair = (s === 'BTC' ? 'XBT' : s) + 'USD';
-        const d = await getJson(`https://api.kraken.com/0/public/Ticker?pair=${pair}`);
-        const k = Object.keys(d.result || {})[0];
-        return parseFloat(d.result[k].c[0]);
-    } },
-    { name: 'okx',            get: async s => parseFloat((await getJson(`https://www.okx.com/api/v5/market/ticker?instId=${s}-USDT`)).data[0].last) },
-    { name: 'bybit',          get: async s => parseFloat((await getJson(`https://api.bybit.com/v5/market/tickers?category=spot&symbol=${s}USDT`)).result.list[0].lastPrice) },
-    { name: 'kucoin',         get: async s => parseFloat((await getJson(`https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=${s}-USDT`)).data.price) },
-    { name: 'cryptocompare',  get: async s => Number((await getJson(`https://min-api.cryptocompare.com/data/price?fsym=${s}&tsyms=USD`)).USD) },
-    { name: 'coingecko',      get: async s => {
-        const id = COINGECKO_IDS[s];
-        if (!id) throw new Error('no coingecko id');
-        const d = await getJson(`https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd`);
-        return Number(d[id].usd);
-    } }
-];
-
-function medianOf(arr) {
-    const s = [...arr].sort((x, y) => x - y);
-    const m = Math.floor(s.length / 2);
-    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-}
-
-async function fetchAllPrices(sym) {
-    const settled = await Promise.allSettled(PRICE_SOURCES.map(async src => {
-        const p = await src.get(sym);
-        if (!(p > 0)) throw new Error('bad price');
-        return { name: src.name, price: p };
-    }));
-    const ok = [];
-    const failed = {};
-    settled.forEach((r, i) => {
-        if (r.status === 'fulfilled') ok.push(r.value);
-        else failed[PRICE_SOURCES[i].name] = String((r.reason && r.reason.message) || r.reason);
-    });
-    let price = 0;
-    if (ok.length) {
-        const m0 = medianOf(ok.map(o => o.price));
-        const near = ok.filter(o => Math.abs(o.price - m0) / m0 <= 0.03);   // drop outliers
-        price = medianOf((near.length ? near : ok).map(o => o.price));
-    }
-    return { price, ok, failed };
-}
-
-async function getCoinPriceUsd(sym) {
-    sym = String(sym || '').toUpperCase();
-    if (STABLE.has(sym)) return 1;
-
-    const cached = priceCache[sym];
-    if (cached && Date.now() - cached.time < PRICE_FRESH_MS) return cached.price;
-
-    if (!priceInflight[sym]) {
-        priceInflight[sym] = (async () => {
-            try {
-                const { price, ok } = await fetchAllPrices(sym);
-                if (price > 0) {
-                    priceCache[sym] = { price, time: Date.now(), sources: ok.length };
-                    return price;
-                }
-            } catch (e) { console.log('price fetch error', sym, e.message); }
-            return 0;
-        })().finally(() => { delete priceInflight[sym]; });
-    }
-    const fresh = await priceInflight[sym];
-    if (fresh > 0) return fresh;
-
-    if (cached && Date.now() - cached.time < PRICE_STALE_MS) return cached.price;
-    if (sym === 'TRX') return 0.33;
-    return 0;
-}
-
-async function getTrxPrice() {
-    const p = await getCoinPriceUsd('TRX');
-    return p > 0 ? p : 0.33;
-}
-
-function isPaidPlanActive(u, now = Date.now()) {
-    return u.planActive !== false && Number(u.ghs) > 0 && !(u.planExpiryDate > 0 && now >= u.planExpiryDate);
-}
-
-// last known TRX price without waiting (used only as a fallback)
-function trxPriceSync() {
-    const c = priceCache['TRX'];
-    return (c && c.price > 0) ? c.price : 0.33;
-}
-
-// USD value per day for this user (background value)
-function dailyUsdRate(u, now = Date.now()) {
-    return isPaidPlanActive(u, now) ? Number(u.ghs) * PAID_RATE_PER_GHS_USD : FREE_DAILY_USD;
-}
-
-// USD value mined since lastClaimTime that is not settled yet
-function accrueUsd(u, now = Date.now()) {
-    const last = Number(u.lastClaimTime) || now;
-    if (now <= last) return 0;
-    let usd = 0;
-    let cursor = last;
-    if (u.planActive !== false && Number(u.ghs) > 0) {
-        const paidEnd = (u.planExpiryDate > 0) ? Math.min(now, u.planExpiryDate) : now;
-        if (paidEnd > cursor) {
-            usd += ((paidEnd - cursor) / 1000) * (Number(u.ghs) * PAID_RATE_PER_GHS_USD / 86400);
-            cursor = paidEnd;
-        }
-    }
-    if (now > cursor) {
-        usd += ((now - cursor) / 1000) * (FREE_DAILY_USD / 86400);
-    }
-    return usd;
-}
-
-// TRX that this unsettled USD value turns into at the given TRX price
-function accrueTrx(u, now, price) {
-    price = price > 0 ? price : trxPriceSync();
-    return accrueUsd(u, now) / price;
-}
-
-// TRX total that is waiting to be collected (already locked TRX + old USD leftovers + new mining) at this price
-function pendingTrxAt(u, now, price) {
-    price = price > 0 ? price : trxPriceSync();
-    return Number(u.accruedTrx || 0) + Number(u.accruedUsd || 0) / price + accrueTrx(u, now, price);
-}
-
-// locks everything mined so far into accruedTrx (at the given price) and restarts the timer
-function settleAccrual(u, now = Date.now(), price = 0) {
-    u.accruedTrx = pendingTrxAt(u, now, price);
-    u.accruedUsd = 0;
-    u.lastClaimTime = now;
-}
-
-// same thing but safe against two requests at the same time (used by the app's refresh)
-async function settleAtomic(u, now, price) {
-    const trx = pendingTrxAt(u, now, price);
-    const done = await User.findOneAndUpdate(
-        { id: u.id, lastClaimTime: u.lastClaimTime },
-        { $set: { accruedTrx: trx, accruedUsd: 0, lastClaimTime: now } },
-        { new: true }
-    );
-    return done || await User.findOne({ id: u.id });
-}
-
-function expireUserPlan(u, now = Date.now(), price = 0) {
-    settleAccrual(u, now, price);
-    u.ghs = 0;
-    u.planActive = false;
-    u.planExpiryDate = 0;
-    u.planStartDate = 0;
-}
-
-// ================== DATABASE ==================
-mongoose.connect(MONGO_URI)
-    .then(async () => {
-        console.log('✅ Connected to MongoDB Atlas Successfully!');
-
-        const RESET_KEY = 'data_reset_v1';
-        try {
-            const metaCol = mongoose.connection.collection('meta');
-            const alreadyReset = await metaCol.findOne({ _id: RESET_KEY });
-            if (!alreadyReset) {
-                await mongoose.model('User').deleteMany({});
-                await mongoose.model('PendingRequest').deleteMany({});
-                await metaCol.insertOne({ _id: RESET_KEY, at: Date.now() });
-                console.log('🧹 ALL DATA RESET TO ZERO (one-time)!');
-            }
-        } catch (err) {
-            console.log('Reset error:', err);
-        }
-
-        try {
-            const currentTime = Date.now();
-            const startPrice = await getTrxPrice();
-            const allUsers = await mongoose.model('User').find({});
-            for (let u of allUsers) {
-                if (u.planActive && u.ghs > 0 && (!u.planStartDate || u.planStartDate === 0)) {
-                    if (u.deposits && Array.isArray(u.deposits)) {
-                        const paidDep = u.deposits.find(d => d.status === 'PAID');
-                        if (paidDep && paidDep.date) {
-                            let parsedTime = Date.parse(paidDep.date);
-                            if (!isNaN(parsedTime)) {
-                                u.planStartDate = parsedTime;
-                                u.planExpiryDate = parsedTime + PLAN_DURATION_MS;
-                                await u.save();
-                            }
-                        }
-                    }
-                }
-
-                if (u.planActive && u.planExpiryDate && u.planExpiryDate > 0 && currentTime >= u.planExpiryDate) {
-                    expireUserPlan(u, currentTime, startPrice);
-                    await u.save();
-                }
-            }
-            console.log('✅ All users plans & 10-day plan expiries auto-synced!');
-        } catch (err) {
-            console.log('Auto-sync error:', err);
-        }
-    })
-    .catch(err => console.error('❌ MongoDB Connection Error:', err));
-
-const userSchema = new mongoose.Schema({
+const UserSchema = new mongoose.Schema({
     id: { type: String, required: true, unique: true },
     username: { type: String, default: 'User' },
-    balance: { type: Number, default: 0 },
-    ghs: { type: Number, default: 0 },
-    lastClaimTime: { type: Number, default: Date.now },
-    accruedTrx: { type: Number, default: 0 },      // mined TRX (locked at settle time) not yet claimed
-    accruedUsd: { type: Number, default: 0 },      // old field, only kept so old data converts to TRX
-    deposits: { type: Array, default: [] },
-    withdrawals: { type: Array, default: [] },
-    isBanned: { type: Boolean, default: false },
-    planActive: { type: Boolean, default: true },
-    planStartDate: { type: Number, default: 0 },
-    planExpiryDate: { type: Number, default: 0 },
-    referredBy: { type: String, default: null },
-    referrals: {
-        level1: { type: Array, default: [] },
-        level2: { type: Array, default: [] },
-        level3: { type: Array, default: [] }
+    balance: { type: Number, default: 0 },                // $CAT (micro-units)
+    bal: {                                                // baaki coins (micro-units)
+        usdt: { type: Number, default: 0 },
+        shib: { type: Number, default: 0 },
+        babydoge: { type: Number, default: 0 }
     },
-    refEarnings: {
-        level1: { type: Number, default: 0 },
-        level2: { type: Number, default: 0 },
-        level3: { type: Number, default: 0 }
-    }
+    isVerified: { type: Boolean, default: false },
+    isBanned: { type: Boolean, default: false },
+    deviceOk: { type: Boolean, default: false },
+    tasks: {
+        tg2: { type: Boolean, default: false },
+        tg3: { type: Boolean, default: false },
+        yt1: { type: Boolean, default: false },
+        yt2: { type: Boolean, default: false }
+    },
+    tapDay: { type: String, default: '' },
+    tapDone: { type: Number, default: 0 },
+    tapLine: { type: Number, default: 0 },
+    tapNext: { type: Number, default: 0 },
+    lastTapAt: { type: Number, default: 0 },
+    // daily check-in (7 din streak). ckLast format: 'YYYY-M-D' (UTC)
+    ckDay: { type: Number, default: 0 },
+    ckLast: { type: String, default: '' },
+    wallet: { type: String, default: null },
+    referredBy: { type: String, default: null },
+    refCredited: { type: Boolean, default: false },
+    joinBonus: { type: Boolean, default: false },
+    referrals: { type: Array, default: [] },
+    adTok: { type: String, default: '' },
+    adTokAt: { type: Number, default: 0 },
+    adLastClaim: { type: Number, default: 0 },
+    adsWatched: { type: Number, default: 0 },
+    adsDay: { type: String, default: '' },
+    adsToday: { type: Number, default: 0 },
+    withdrawals: { type: Array, default: [] },
+    createdAt: { type: Number, default: Date.now }
 });
-const User = mongoose.model('User', userSchema);
+UserSchema.index({ referredBy: 1 });
+const User = mongoose.model('User', UserSchema);
 
-const pendingRequestSchema = new mongoose.Schema({
-    reqId: { type: String, required: true, unique: true },
-    type: { type: String, required: true },
+// Transaction history (90 din baad apne aap delete). amount / from / to micro-units me.
+const TxSchema = new mongoose.Schema({
     userId: { type: String, required: true },
-    username: { type: String },
-    amount: { type: String, required: true },      // display string in the user's chosen coin, e.g. "3.061200 TRX"
-    usdtAmount: { type: Number, default: 1 },
-    coin: { type: String },                        // e.g. "LTC (Litecoin)"
-    coinSymbol: { type: String },                  // e.g. "LTC"
-    coinAmount: { type: Number, default: 0 },      // exact amount in that coin
-    trxAmount: { type: Number, default: 0 },       // withdraw: TRX deducted from balance (used for refunds)
-    usdValue: { type: Number, default: 0 },
-    price: { type: Number, default: 0 },           // live coin price (USD) at request time
-    txHash: { type: String },
-    address: { type: String },
-    adminMsgId: { type: Number },
-    status: { type: String, default: 'PENDING' }
+    type: { type: String, required: true },     // tap task ad referral bonus checkin convert withdraw refund admin
+    dir: { type: String, default: 'in' },
+    coin: { type: String, default: 'zex' },
+    amount: { type: Number, default: 0 },
+    from: { type: mongoose.Schema.Types.Mixed, default: null },
+    to: { type: mongoose.Schema.Types.Mixed, default: null },
+    status: { type: String, default: '' },
+    reqId: { type: String, default: '' },
+    date: { type: Number, default: Date.now },
+    exp: { type: Date, default: Date.now, expires: 90 * 24 * 3600 }
 });
-const PendingRequest = mongoose.model('PendingRequest', pendingRequestSchema);
+TxSchema.index({ userId: 1, date: -1 });
+const Tx = mongoose.model('Tx', TxSchema);
+const logTx = (userId, type, coin, amount, extra) =>
+    Tx.create(Object.assign({ userId: String(userId), type, coin, amount, dir: 'in', date: Date.now() }, extra || {}))
+        .catch(e => console.log('logTx error:', e.message));
+async function logTap(userId, credit) {
+    const now = Date.now();
+    try {
+        const r = await Tx.findOneAndUpdate(
+            { userId, type: 'tap', date: { $gte: now - 60000 } },
+            { $inc: { amount: credit }, $set: { date: now } },
+            { sort: { date: -1 } }
+        );
+        if (!r) await Tx.create({ userId, type: 'tap', dir: 'in', coin: 'zex', amount: credit, date: now });
+    } catch (e) { console.log('logTap error:', e.message); }
+}
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+// ek user ki ek waqt me sirf ek pending withdrawal
+const PendingRequest = mongoose.model('PendingRequest', new mongoose.Schema({
+    reqId: { type: String, required: true, unique: true },
+    userId: { type: String, required: true, unique: true },
+    coin: { type: String, default: 'babydoge' },
+    amount: { type: Number, required: true },           // micro-units (usi coin ke)
+    address: { type: String, required: true }
+}));
 
-app.use((req, res, next) => {
-    req.cookies = {};
-    const cookieHeader = req.headers.cookie;
-    if (cookieHeader) {
-        cookieHeader.split(';').forEach(cookie => {
-            const parts = cookie.split('=');
-            req.cookies[parts.shift().trim()] = decodeURIComponent(parts.join('='));
-        });
+const PendingClaim = mongoose.model('PendingClaim', new mongoose.Schema({
+    userId: { type: String, required: true, unique: true },
+    task: { type: String, required: true },
+    createdAt: { type: Number, default: Date.now }
+}));
+
+// ---------- LIVE PRICES (server snapshot, USD) ----------
+// CoinGecko free limit bachane ke liye: har 3 minute me ek baar refresh, snapshot 15 minute tak valid.
+const PRICE_REFRESH = 3 * 60 * 1000;
+const PRICE_MAX_AGE = 15 * 60 * 1000;
+let PX = { shib: 0, babydoge: 0, usdt: 0, at: 0, src: '' };
+const validPx = p => !!p && [p.shib, p.babydoge, p.usdt].every(v => Number.isFinite(+v) && +v > 0);
+const pxFresh = () => validPx(PX) && Date.now() - PX.at < PRICE_MAX_AGE;
+async function getJSON(url, headers) {
+    const r = await fetch(url, { headers: headers || {}, signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+}
+let pxBusy = false;
+const setPx = (p, src) => {
+    if (!validPx(p)) return false;
+    PX = { shib: +p.shib, babydoge: +p.babydoge, usdt: +p.usdt, at: Date.now(), src };
+    return true;
+};
+// Price sources (upar se neeche try hote hain, jo pehle chal jaye wahi use hota hai).
+// MEXC / Gate.io / Binance-style APIs ko key nahi chahiye. USDT = 1 USD (stablecoin) in sources ke liye.
+const PRICE_SOURCES = [
+    {
+        name: 'MEXC',
+        run: async () => {
+            const j = await getJSON('https://api.mexc.com/api/v3/ticker/price?symbols=%5B%22SHIBUSDT%22,%22BABYDOGEUSDT%22%5D');
+            const m = {};
+            (Array.isArray(j) ? j : []).forEach(x => { m[x.symbol] = Number(x.price); });
+            return { shib: m.SHIBUSDT, babydoge: m.BABYDOGEUSDT, usdt: 1 };
+        }
+    },
+    {
+        name: 'Gate.io',
+        run: async () => {
+            const [a, b] = await Promise.all([
+                getJSON('https://api.gateio.ws/api/v4/spot/tickers?currency_pair=SHIB_USDT'),
+                getJSON('https://api.gateio.ws/api/v4/spot/tickers?currency_pair=BABYDOGE_USDT')
+            ]);
+            return { shib: Number(a[0] && a[0].last), babydoge: Number(b[0] && b[0].last), usdt: 1 };
+        }
+    },
+    {
+        name: 'KuCoin',
+        run: async () => {
+            const [a, b] = await Promise.all([
+                getJSON('https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=SHIB-USDT'),
+                getJSON('https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=BABYDOGE-USDT')
+            ]);
+            return { shib: Number(a.data && a.data.price), babydoge: Number(b.data && b.data.price), usdt: 1 };
+        }
+    },
+    {
+        name: 'CoinGecko',
+        run: async () => {
+            const j = await getJSON(
+                'https://api.coingecko.com/api/v3/simple/price?ids=shiba-inu,baby-doge-coin,tether&vs_currencies=usd',
+                COINGECKO_API_KEY ? { 'x-cg-demo-api-key': COINGECKO_API_KEY } : {}
+            );
+            return { shib: j['shiba-inu'] && j['shiba-inu'].usd, babydoge: j['baby-doge-coin'] && j['baby-doge-coin'].usd, usdt: j.tether && j.tether.usd };
+        }
     }
-    next();
-});
+];
+if (CRYPTOCOMPARE_API_KEY) {
+    PRICE_SOURCES.push({
+        name: 'CryptoCompare',
+        run: async () => {
+            const j = await getJSON('https://min-api.cryptocompare.com/data/pricemulti?fsyms=SHIB,BABYDOGE,USDT&tsyms=USD',
+                { authorization: 'Apikey ' + CRYPTOCOMPARE_API_KEY });
+            return { shib: j.SHIB && j.SHIB.USD, babydoge: j.BABYDOGE && j.BABYDOGE.USD, usdt: j.USDT && j.USDT.USD };
+        }
+    });
+}
+async function fetchPrices() {
+    if (pxBusy) return;
+    pxBusy = true;
+    try {
+        for (const src of PRICE_SOURCES) {
+            try {
+                const p = await src.run();
+                if (setPx(p, src.name)) return;
+                console.log(src.name + ' price error: invalid data');
+            } catch (e) { console.log(src.name + ' price error:', e.message); }
+        }
+        console.log('⚠️ Live price update failed (old snapshot', PX.at ? Math.round((Date.now() - PX.at) / 1000) + 's old' : 'none', ')');
+    } finally { pxBusy = false; }
+}
+fetchPrices();
+setInterval(fetchPrices, PRICE_REFRESH).unref();
+const coinUsd = c => (c === 'zex' ? PX.babydoge : PX[c]);
 
-// the Mini App is hosted on another domain (Vercel), so CORS must allow it and its login header
-app.use((req, res, next) => {
-    res.header('Access-Control-Allow-Origin', '*');
-    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, X-Tg-Init-Data');
-    res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+// Minimum withdraw (micro-units, usi coin ke). 0 = price available nahi.
+function minWdMicro(c) {
+    if (c === 'babydoge') return Math.round(MIN_WITHDRAW_BD * U);
+    if (!pxFresh()) return 0;
+    return Math.round(ceilDp(MIN_WITHDRAW_BD * PX.babydoge / PX[c], COINS[c].dp) * U);
+}
+
+// ---------- MULTIPLE ACCOUNT DETECTION (1 device = 1 account) ----------
+const DEVICE_LOCK = true;
+const FP_LOCK = true;
+
+const Device = mongoose.model('Device', new mongoose.Schema({
+    deviceId: { type: String, required: true, unique: true },
+    userId: { type: String, required: true, index: true },
+    fp: { type: String, default: '', index: true },
+    fp2: { type: String, default: '', index: true },
+    ip: { type: String, default: '' },
+    createdAt: { type: Number, default: Date.now },
+    lastSeen: { type: Number, default: Date.now }
+}));
+const conflictLogged = new Set();
+
+function normIp(ip) {
+    ip = String(ip || '').replace(/^::ffff:/, '');
+    if (ip.includes(':')) return ip.split(':').slice(0, 4).join(':');
+    return ip;
+}
+
+async function deviceConflict(userId, deviceId, fp, fp2, ip, skipFp) {
+    if (!deviceId || deviceId.length < 8 || deviceId.length > 100) return 'missing';
+    const or = [{ deviceId }];
+    if (FP_LOCK && !skipFp && fp && fp2 && ip) or.push({ fp, fp2, ip });
+    const others = await Device.find({ userId: { $ne: userId }, $or: or }, { userId: 1, deviceId: 1, createdAt: 1 });
+    const mine = await Device.findOne({ deviceId, userId });
+    if (others.length) {
+        const oldestOther = Math.min(...others.map(o => o.createdAt));
+        if (!mine || mine.createdAt >= oldestOther) {
+            const first = others.find(o => o.createdAt === oldestOther) || others[0];
+            const lk = userId + '>' + first.userId;
+            if (!conflictLogged.has(lk)) {
+                if (conflictLogged.size > 5000) conflictLogged.clear();
+                conflictLogged.add(lk);
+                console.log(`🚫 Multi-account: user ${userId} blocked, matches older user ${first.userId}`);
+            }
+            return 'conflict';
+        }
+    }
+    if (!mine) {
+        try { await Device.create({ deviceId, userId, fp, fp2, ip }); }
+        catch (e) {
+            const d = await Device.findOne({ deviceId });
+            if (d && d.userId !== userId) return 'conflict';
+        }
+    } else if (mine.fp !== fp || mine.fp2 !== fp2 || mine.ip !== ip) {
+        await Device.updateOne({ deviceId, userId }, { $set: { fp, fp2, ip, lastSeen: Date.now() } });
+    }
+    return null;
+}
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const wrap = fn => (req, res, next) => fn(req, res, next).catch(e => {
+    console.log('Error:', e);
+    res.status(500).json({ ok: false, error: 'Server error' });
+});
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const utcDay = (ms = Date.now()) => new Date(ms).toISOString().slice(0, 10);
+// Frontend dateKey ke same format: 'YYYY-M-D' (UTC, bina zero padding)
+const dayKey = (ms = Date.now()) => { const d = new Date(ms); return d.getUTCFullYear() + '-' + (d.getUTCMonth() + 1) + '-' + d.getUTCDate(); };
+
+// ---------- RATE LIMIT / REPLAY PROTECTION / LOCKS ----------
+const rlMap = new Map();
+function rl(key, max, win) {
+    const now = Date.now();
+    let e = rlMap.get(key);
+    if (!e || now - e.t > win) { e = { n: 0, t: now }; rlMap.set(key, e); }
+    e.n++;
+    return e.n <= max;
+}
+const nonces = new Map();
+const guardAt = new Map();
+const meCheckAt = new Map();
+const NONCE_TTL = 20 * 60 * 1000;
+
+setInterval(() => {
+    const now = Date.now();
+    for (const [k, e] of rlMap) if (now - e.t > 120000) rlMap.delete(k);
+    for (const [k, t] of nonces) if (t < now) nonces.delete(k);
+    for (const [k, t] of guardAt) if (now - t > 3600000) guardAt.delete(k);
+    for (const [k, t] of meCheckAt) if (now - t > 3600000) meCheckAt.delete(k);
+}, 60000).unref();
+
+const locks = new Map();
+async function withLock(key, fn) {
+    const prev = locks.get(key) || Promise.resolve();
+    let release;
+    const cur = new Promise(r => { release = r; });
+    const chain = prev.then(() => cur);
+    locks.set(key, chain);
+    await prev;
+    try { return await fn(); }
+    finally { release(); if (locks.get(key) === chain) locks.delete(key); }
+}
+
+async function tg(method, body) {
+    try {
+        const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(8000)
+        });
+        return await r.json();
+    } catch (e) {
+        console.log('Telegram error:', method, e.message);
+        return { ok: false, description: e.message };
+    }
+}
+const sendMsg = (chat_id, text, reply_markup, html = true) =>
+    tg('sendMessage', { chat_id, text, reply_markup, ...(html ? { parse_mode: 'HTML' } : {}) });
+
+async function sendWelcome(chatId, reply_markup) {
+    if (WELCOME_IMG) {
+        const isGif = /\.(gif|mp4)(\?.*)?$/i.test(WELCOME_IMG);
+        const r = await tg(isGif ? 'sendAnimation' : 'sendPhoto', {
+            chat_id: chatId,
+            [isGif ? 'animation' : 'photo']: WELCOME_IMG,
+            caption: WELCOME_TEXT,
+            parse_mode: 'HTML',
+            reply_markup
+        });
+        if (r.ok) return r;
+        console.log('Welcome image failed, sending text only:', r.description || '');
+    }
+    return sendMsg(chatId, WELCOME_TEXT, reply_markup);
+}
+
+// FIX: Telegram check fail ho to 1 baar dobara try karta hai (temporary network/timeout masle ke liye)
+async function isMember(channel, userId) {
+    let r = null;
+    for (let i = 0; i < 2; i++) {
+        r = await tg('getChatMember', { chat_id: channel, user_id: Number(userId) });
+        if (r.ok) break;
+        if (i === 0) await sleep(400);
+    }
+    if (!r.ok) { console.log('getChatMember failed for', channel, r.description || ''); return null; }
+    const s = r.result.status;
+    return ['member', 'administrator', 'creator'].includes(s) || (s === 'restricted' && r.result.is_member === true);
+}
+
+async function checkVerifyChannels(userId) {
+    const results = await Promise.all(VERIFY_CHANNELS.map(ch => isMember(ch.id, userId)));
+    if (results.some(m => m === null)) return { error: 'Channel check failed' };
+    const missing = VERIFY_CHANNELS.filter((ch, i) => !results[i]).map(ch => ch.name);
+    return { ok: missing.length === 0, missing };
+}
+
+// FIX: Agar Telegram check hi fail ho jaye (bot admin nahi / network masla), to already verified user ko
+// block NAHI karte (fail-open). Sirf tab block hota hai jab pakka pata chale ke user ne channel chhod diya.
+async function telegramGuard(user) {
+    if (!user.isVerified) return 'Please verify channels first.';
+    const c = await checkVerifyChannels(user.id);
+    if (c.error) return null;
+    if (!c.ok) {
+        await User.updateOne({ id: user.id }, { isVerified: false });
+        guardAt.delete(user.id);
+        return 'Must join all channels and tap Check again.';
+    }
+    return null;
+}
+async function guardCached(user) {
+    if (Date.now() - (guardAt.get(user.id) || 0) < 5 * 60 * 1000) return null;
+    const g = await telegramGuard(user);
+    if (!g) guardAt.set(user.id, Date.now());
+    return g;
+}
+
+function validateInitData(initData) {
+    if (!initData || initData.length > 4096) return null;
+    const p = new URLSearchParams(initData);
+    const hash = p.get('hash');
+    if (!hash) return null;
+    p.delete('hash');
+    const str = [...p.entries()].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+    const secret = crypto.createHmac('sha256', 'WebAppData').update(BOT_TOKEN).digest();
+    const calc = crypto.createHmac('sha256', secret).update(str).digest('hex');
+    const a = Buffer.from(calc), b = Buffer.from(hash);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    if (Date.now() / 1000 - Number(p.get('auth_date') || 0) > 86400) return null;
+    try { return JSON.parse(p.get('user')); } catch (e) { return null; }
+}
+function displayName(u) { return u.username ? `@${u.username}` : (u.first_name || 'User'); }
+
+async function auth(req, res, next) {
+    try {
+        if (!dbReady()) return res.status(503).json({ ok: false, error: 'DB not ready (503)' });
+        if (!rl('ip:' + req.ip, 600, 60000)) return res.status(429).json({ ok: false, error: 'Too many requests. Please slow down.' });
+
+        const u = validateInitData(req.headers['x-init-data']);
+        if (!u || !u.id) return res.status(401).json({ ok: false, error: 'Please open via bot.' });
+        const id = String(u.id);
+
+        const ts = Number(req.headers['x-ts']);
+        const nonce = String(req.headers['x-nonce'] || '');
+        if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 15 * 60 * 1000) {
+            return res.status(400).json({ ok: false, error: 'Please set your phone date & time to automatic and reopen the app.' });
+        }
+        if (nonce.length < 8 || nonce.length > 64 || nonces.has(id + ':' + nonce) || nonces.size > 300000) {
+            return res.status(400).json({ ok: false, error: 'Invalid request. Please reopen the app.' });
+        }
+        nonces.set(id + ':' + nonce, Date.now() + NONCE_TTL);
+
+        if (!rl('u:' + id, 150, 60000)) return res.status(429).json({ ok: false, error: 'Too many requests. Please slow down.' });
+
+        let user;
+        try {
+            user = await User.findOneAndUpdate({ id }, { $set: { username: displayName(u) } },
+                { upsert: true, new: true, setDefaultsOnInsert: true });
+        } catch (e) {
+            if (e && e.code === 11000) user = await User.findOneAndUpdate({ id }, { $set: { username: displayName(u) } }, { new: true });
+            else throw e;
+        }
+        if (!user) return res.status(500).json({ ok: false, error: 'Server error' });
+        if (user.isBanned) return res.status(403).json({ ok: false, banned: true, error: 'Your account is banned.' });
+
+        if (DEVICE_LOCK) {
+            const dev = await deviceConflict(
+                id,
+                String(req.headers['x-device-id'] || '').trim(),
+                String(req.headers['x-device-fp'] || '').trim().slice(0, 64),
+                String(req.headers['x-device-fp2'] || '').trim().slice(0, 64),
+                normIp(req.ip),
+                !!user.deviceOk
+            );
+            if (dev === 'conflict') return res.status(403).json({ ok: false, code: 'MULTI_ACCOUNT', error: 'Multiple account detected. Only one account per device is allowed.' });
+            if (dev === 'missing') return res.status(400).json({ ok: false, error: 'Please reopen the app from the bot.' });
+        }
+        req.user = user;
+        next();
+    } catch (e) {
+        console.log('Auth error:', e);
+        res.status(500).json({ ok: false, error: 'Server error' });
+    }
+}
+
+function tapState(u) {
+    const same = u.tapDay === utcDay();
+    return { done: same ? u.tapDone : 0, line: same ? u.tapLine : 0, next: same ? u.tapNext : 0 };
+}
+
+function cleanReferrals(list) {
+    return (Array.isArray(list) ? list : []).map(r => {
+        r = r || {};
+        const id = r.id || r.userId || r.uid || r.user;
+        if (!id) return null;
+        const bonus = Number(r.bonus || r.amount);
+        const b = Number.isFinite(bonus) && bonus > 0 ? bonus : fromMicro(REF_BONUS);
+        return { id: String(id), date: r.date || r.createdAt || r.time || null, bonus: b, bonusZex: b, status: 'COMPLETED' };
+    }).filter(Boolean);
+}
+
+function publicUser(u, pending) {
+    const t = tapState(u);
+    const today = utcDay();
+    const minWd = {};
+    WD_COINS.forEach(c => { const m = minWdMicro(c); if (m) minWd[c] = fromMicro(m); });
+    const view = {
+        id: u.id,
+        username: u.username,
+        serverTime: Date.now(),
+        isVerified: u.isVerified,
+        balances: {
+            zex: fromMicro(u.balance),
+            usdt: fromMicro(u.bal && u.bal.usdt),
+            shib: fromMicro(u.bal && u.bal.shib),
+            babydoge: fromMicro(u.bal && u.bal.babydoge)
+        },
+        rules: { minRefs: MIN_REFS, minAds: MIN_ADS, minWithdraw: minWd, checkin: CHECKIN_ZEX.map(x => x / U) },
+        // Reward amounts BabyDoge units me (= $CAT 1:1). App yahi dikhata hai.
+        rewardsBD: {
+            task: TASK_REWARD / U,
+            ref: REF_BONUS / U,
+            join: JOIN_BONUS / U,
+            ad: AD_REWARD / U,
+            round: ROUND_REWARD / U,
+            dayMax: ROUND_REWARD * ROUNDS_PER_DAY / U
+        },
+        tasks: {
+            tg2: !!(u.tasks && u.tasks.tg2), tg3: !!(u.tasks && u.tasks.tg3),
+            yt1: !!(u.tasks && u.tasks.yt1), yt2: !!(u.tasks && u.tasks.yt2)
+        },
+        taskLinks: { tg2: TG_TASKS.tg2.url },
+        tap: {
+            done: t.done, max: ROUNDS_PER_DAY, target: TAP_TARGET,
+            perTap: ROUND_REWARD / TAP_TARGET / U,
+            lineTaps: t.line, cooldown: COOLDOWN, nextTime: t.next
+        },
+        checkin: { day: Number(u.ckDay) || 0, last: u.ckLast || '' },
+        ads: {
+            reward: AD_REWARD / U,
+            watched: Number(u.adsWatched) || 0,
+            earnedZex: (Number(u.adsWatched) || 0) * AD_REWARD / U,
+            today: u.adsDay === today ? (Number(u.adsToday) || 0) : 0
+        },
+        proof: pending ? { task: pending.task, status: 'ready' } : null,
+        referrals: cleanReferrals(u.referrals),
+        withdrawals: (Array.isArray(u.withdrawals) ? u.withdrawals : []).slice(0, 50)
+    };
+    if (pxFresh()) view.prices = { shib: PX.shib, babydoge: PX.babydoge, usdt: PX.usdt, at: PX.at };
+    return view;
+}
+
+async function userView(u) {
+    const [p, txs] = await Promise.all([
+        PendingClaim.findOne({ userId: u.id }),
+        Tx.find({ userId: u.id }).sort({ date: -1 }).limit(100).lean()
+    ]);
+    const view = publicUser(u, p);
+    view.transactions = txs.map(t => {
+        const o = { type: t.type, dir: t.dir, coin: t.coin, amount: fromMicro(t.amount), date: t.date };
+        if (t.status) o.status = t.status;
+        if (t.from) o.from = { coin: t.from.coin, amount: fromMicro(t.from.amount) };
+        if (t.to) o.to = { coin: t.to.coin, amount: fromMicro(t.to.amount) };
+        return o;
+    });
+    const paid = new Map(cleanReferrals(u.referrals).map(r => [r.id, r]));
+    const team = await User.find({ referredBy: u.id, isVerified: true }, { id: 1, createdAt: 1 })
+        .sort({ createdAt: -1 }).limit(500).lean();
+    const seen = new Set();
+    const list = [];
+    team.forEach(t => {
+        seen.add(t.id);
+        const r = paid.get(t.id);
+        list.push({ id: t.id, date: r ? r.date : t.createdAt, bonus: r ? r.bonus : 0, bonusZex: r ? r.bonusZex : 0, status: 'COMPLETED' });
+    });
+    paid.forEach((r, id) => { if (!seen.has(id)) list.push(r); });
+    view.referrals = list;
+    return view;
+}
+
+// ---------- USER STATS (admin ko withdraw request me dikhane ke liye) ----------
+async function userStats(userId) {
+    const id = String(userId);
+    const [refs, u] = await Promise.all([
+        User.countDocuments({ referredBy: id, isVerified: true }),
+        User.findOne({ id }, { withdrawals: 1, adsWatched: 1 }).lean()
+    ]);
+    const w = (Array.isArray(u && u.withdrawals) ? u.withdrawals : []).filter(x => x && String(x.status).toUpperCase() === 'PAID');
+    const by = {};
+    w.forEach(x => { const c = COINS[x.coin] ? x.coin : 'babydoge'; by[c] = (by[c] || 0) + Number(x.amount || 0); });
+    return { refs, ads: (u && Number(u.adsWatched)) || 0, paidCount: w.length, by };
+}
+const paidText = by => {
+    const k = Object.keys(by || {});
+    return k.length ? k.map(c => `${Number(by[c]).toLocaleString('en-US', { maximumFractionDigits: COINS[c].dp })} ${COINS[c].sym}`).join(', ') : '0';
+};
+const statsLine = s =>
+    `👥 Verified Referrals: <b>${s.refs}</b>\n` +
+    `🎬 Ads Watched: <b>${s.ads || 0}</b>\n` +
+    `📤 Total Withdrawn: <b>${esc(paidText(s.by))}</b> (${s.paidCount} paid)`;
+
+// ---------- REFERRAL CREDIT ----------
+async function creditReferral(userId) {
+    const u = await User.findOne({ id: String(userId) });
+    if (!u || !u.isVerified || !u.referredBy || u.referredBy === u.id) return false;
+    const refId = u.referredBy;
+
+    await User.collection.updateOne({ id: refId, referrals: { $not: { $type: 'array' } } }, { $set: { referrals: [] } });
+    const refDoc = await User.findOne({ id: refId }, { referrals: 1 }).lean();
+    if (!refDoc) return false;
+    const inList = (Array.isArray(refDoc.referrals) ? refDoc.referrals : []).some(r => r && String(r.id) === u.id);
+    if (inList) {
+        if (!u.refCredited) await User.updateOne({ id: u.id }, { $set: { refCredited: true } });
+        return false;
+    }
+    const claim = await User.findOneAndUpdate({ id: u.id, refCredited: { $ne: true } }, { $set: { refCredited: true } });
+    if (!claim) return false;
+
+    try {
+        const ref = await User.findOneAndUpdate({ id: refId }, {
+            $inc: { balance: REF_BONUS },
+            $push: { referrals: { id: u.id, date: new Date().toISOString(), bonus: fromMicro(REF_BONUS), bonusZex: fromMicro(REF_BONUS), status: 'COMPLETED' } }
+        }, { new: true });
+        if (!ref) throw new Error('referrer not found');
+        logTx(ref.id, 'referral', 'zex', REF_BONUS);
+        console.log(`✅ Referral credited: ${u.id} -> ${ref.id}`);
+        sendMsg(ref.id,
+            `🎉 <b>New Referral Joined!</b>\n\n` +
+            `👥 A new user has successfully joined through your referral link.\n\n` +
+            `💰 <b>${REF_BONUS / U / 1e6}M ${COIN}</b> has been added to your balance!\n\n` +
+            `🚀 Keep inviting friends and earn more ${COIN}!`
+        ).then(r => { if (!r.ok) console.log('Referral notify failed:', r.description || ''); });
+        return true;
+    } catch (e) {
+        await User.updateOne({ id: u.id }, { $set: { refCredited: false } });
+        throw e;
+    }
+}
+async function creditPendingForReferrer(refId) {
+    const kids = await User.find({ referredBy: String(refId), isVerified: true }, { id: 1 }).limit(500).lean();
+    if (!kids.length) return;
+    const me = await User.findOne({ id: String(refId) }, { referrals: 1 }).lean();
+    const have = new Set(cleanReferrals(me && me.referrals).map(r => r.id));
+    for (const k of kids) if (!have.has(k.id)) await creditReferral(k.id);
+}
+
+// CORS
+app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-init-data, x-device-id, x-device-fp, x-device-fp2, x-ts, x-nonce');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     next();
 });
+app.use(express.json({ limit: '10kb' }));
+app.use(express.urlencoded({ extended: false, limit: '10kb' }));
+app.use((req, res, next) => { res.setHeader('X-Content-Type-Options', 'nosniff'); next(); });
+// index.html ko cache na karo taake Telegram hamesha naya version le
+app.use(express.static(path.join(__dirname, 'public'), {
+    setHeaders: (res, filePath) => {
+        if (/\.html?$/i.test(filePath)) res.setHeader('Cache-Control', 'no-store, must-revalidate');
+    }
+}));
+app.get('/health', (req, res) => res.send(dbReady() ? 'OK' : 'OK (database connecting)'));
+app.get('/api/ping', (req, res) => res.json({ ok: true, db: dbReady(), priceOk: pxFresh(), version: 'cat-coin-v1' }));
 
-// Signed cookie sessions: still valid after the server sleeps/restarts (Render free plan restarts often)
-const SESSION_SECRET = process.env.SESSION_SECRET || (String(BOT_TOKEN || '') + String(ADMIN_PASSWORD || '') + 'tr-session');
-function signSession(exp) { return crypto.createHmac('sha256', SESSION_SECRET).update(String(exp)).digest('hex'); }
-function makeSession() { const exp = Date.now() + 24 * 60 * 60 * 1000; return exp + '.' + signSession(exp); }
-function validSession(token) {
+// ---------- USER API ----------
+async function backgroundVerifyCheck(userId, hasReferrer) {
     try {
-        if (!token) return false;
-        const parts = String(token).split('.');
-        if (parts.length !== 2) return false;
-        const exp = Number(parts[0]);
-        if (!(exp > Date.now())) return false;
-        const a = Buffer.from(parts[1]);
-        const b = Buffer.from(signSession(exp));
-        return a.length === b.length && crypto.timingSafeEqual(a, b);
-    } catch (e) { return false; }
-}
-
-const loginFails = {};
-function loginBlocked(ip) { const f = loginFails[ip]; return !!(f && f.count >= 8 && Date.now() - f.last < 10 * 60 * 1000); }
-
-function checkAdminAuth(req, res, next) {
-    if (validSession(req.cookies.admin_session)) return next();
-    if (req.method !== 'GET') return res.status(401).json({ success: false, message: "Session expired. Please login again." });
-    return res.redirect('/admin/login');
-}
-
-// ================== TELEGRAM HELPERS (HTML mode - no more Markdown errors) ==================
-function stripTags(t) { return String(t).replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
-
-async function tgCall(method, body) {
-    const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-    });
-    return await r.json();
-}
-
-async function sendTelegramMessage(chatId, text, replyMarkup = null) {
-    try {
-        let body = { chat_id: chatId, text: text, parse_mode: 'HTML' };
-        if (replyMarkup) body.reply_markup = replyMarkup;
-        let data = await tgCall('sendMessage', body);
-        if (!data.ok) {
-            console.log('Telegram sendMessage failed:', data.description);
-            // fallback: plain text, so admin/user always gets the message
-            delete body.parse_mode;
-            body.text = stripTags(text);
-            data = await tgCall('sendMessage', body);
+        const r = await checkVerifyChannels(userId);
+        if (r.ok === false) {
+            await User.updateOne({ id: userId }, { isVerified: false });
+            guardAt.delete(userId);
+        } else if (r.ok === true) {
+            try {
+                if (hasReferrer) await creditReferral(userId);
+                await creditPendingForReferrer(userId);
+            } catch (e) { console.log('Referral step error (ignored):', e.message); }
         }
-        return data;
-    } catch (e) {
-        console.log("Telegram API Error:", e);
-        return null;
-    }
+    } catch (e) { console.log('Background channel check error (ignored):', e.message); }
 }
 
-async function sendTelegramPhoto(chatId, photoUrl, caption = '', replyMarkup = null) {
-    try {
-        let body = { chat_id: chatId, photo: photoUrl, caption: caption, parse_mode: 'HTML' };
-        if (replyMarkup) body.reply_markup = replyMarkup;
-        let data = await tgCall('sendPhoto', body);
-        if (!data.ok) {
-            console.log('Telegram sendPhoto failed:', data.description);
-            delete body.parse_mode;
-            body.caption = stripTags(caption);
-            data = await tgCall('sendPhoto', body);
-        }
-        return data;
-    } catch (e) {
-        console.log("Telegram Photo Broadcast Error:", e);
-        return null;
+app.post('/api/me', auth, wrap(async (req, res) => {
+    const u = req.user;
+    if (u.isVerified && Date.now() - (meCheckAt.get(u.id) || 0) > 5 * 60 * 1000) {
+        meCheckAt.set(u.id, Date.now());
+        backgroundVerifyCheck(u.id, !!u.referredBy);
     }
-}
+    let data;
+    try { data = await userView(u); }
+    catch (e) { console.log('userView error, using basic view:', e.message); data = publicUser(u, null); }
+    res.json({ ok: true, data });
+}));
 
-async function editTelegramMessage(chatId, messageId, text, replyMarkup = null) {
-    try {
-        let body = { chat_id: chatId, message_id: messageId, text: text, parse_mode: 'HTML' };
-        if (replyMarkup) body.reply_markup = replyMarkup;
-        let data = await tgCall('editMessageText', body);
-        if (!data.ok) {
-            console.log('Telegram edit failed:', data.description);
-            delete body.parse_mode;
-            body.text = stripTags(text);
-            data = await tgCall('editMessageText', body);
-        }
-        return data;
-    } catch (e) {
-        console.log("Telegram Edit Error:", e);
-        return null;
-    }
-}
+app.post('/api/verify', auth, wrap(async (req, res) => {
+    const u = req.user;
+    const r = await checkVerifyChannels(u.id);
+    if (r.error) return res.json({ ok: false, error: 'Could not verify right now, please try again shortly' });
+    if (!r.ok) return res.json({ ok: false, missing: r.missing, error: 'Must join all channels and tap Check again.' });
 
-async function answerCallbackQuery(callbackQueryId, text, showAlert = false) {
-    try {
-        await tgCall('answerCallbackQuery', { callback_query_id: callbackQueryId, text: text, show_alert: showAlert });
-    } catch (e) {
-        console.log("Callback Answer Error:", e);
-    }
-}
+    await User.updateOne({ id: u.id }, { isVerified: true });
+    meCheckAt.set(u.id, Date.now());
 
-// ================== REQUEST TEXT (admin) ==================
-function reqAmountLabel(r) {
-    const a = String(r.amount || '');
-    if (/[A-Za-z]/.test(a)) return a;
-    return r.type === 'withdraw' ? `${a} TRX` : a;
-}
+    const jb = await User.findOneAndUpdate(
+        { id: u.id, joinBonus: { $ne: true } },
+        { $set: { joinBonus: true }, $inc: { balance: JOIN_BONUS } }
+    );
+    const gotJoin = !!jb;
+    if (gotJoin) logTx(u.id, 'bonus', 'zex', JOIN_BONUS);
 
-function adminRequestText(r, statusLine) {
-    const uname = r.username ? ` (${esc(r.username)})` : '';
-    let t;
-    if (r.type === 'deposit') {
-        t = `📥 <b>Deposit Request</b>\n\n` +
-            `👤 User: <code>${esc(r.userId)}</code>${uname}\n` +
-            `🪙 Coin: <b>${esc(r.coin || r.coinSymbol || 'TRX')}</b>\n` +
-            `💰 Amount: <b>${esc(reqAmountLabel(r))}</b>\n` +
-            `💵 Worth: ≈ ${esc(r.usdtAmount)} USDT` +
-            (r.price > 0 && r.coinSymbol && !STABLE.has(r.coinSymbol) ? `\n📈 Live Rate: 1 ${esc(r.coinSymbol)} = $${Number(r.price).toFixed(4)}` : '') +
-            `\n🔑 TxHash: <code>${esc(r.txHash)}</code>`;
-    } else {
-        t = `📤 <b>Withdraw Request</b>\n\n` +
-            `👤 User: <code>${esc(r.userId)}</code>${uname}\n` +
-            `🪙 Coin: <b>${esc(r.coin || r.coinSymbol || 'TRX')}</b>\n` +
-            `💰 Pay Amount: <b>${esc(reqAmountLabel(r))}</b>\n` +
-            `💵 Value: <b>$${Number(r.usdValue || 0).toFixed(2)}</b> (deducted ${Number(r.trxAmount || parseFloat(r.amount) || 0).toFixed(4)} TRX)` +
-            (r.price > 0 && r.coinSymbol && !STABLE.has(r.coinSymbol) ? `\n📈 Live Rate: 1 ${esc(r.coinSymbol)} = $${Number(r.price).toFixed(4)}` : '') +
-            `\n🏦 Address:\n<code>${esc(r.address)}</code>`;
-    }
-    if (statusLine) t += `\n\n${statusLine}`;
-    return t;
-}
+    try { await creditReferral(u.id); }
+    catch (e) { console.log('creditReferral error (ignored):', e.message); }
 
-function approveRejectKeyboard(reqId) {
-    return {
-        inline_keyboard: [[
-            { text: "✅ Approve", callback_data: `approve_${reqId}` },
-            { text: "❌ Reject", callback_data: `reject_${reqId}` }
-        ]]
-    };
-}
+    const fresh = await User.findOne({ id: u.id });
+    let data;
+    try { data = await userView(fresh); }
+    catch (e) { console.log('userView error in verify:', e.message); data = publicUser(fresh, null); }
+    res.json({ ok: true, joinBonus: gotJoin, data });
+}));
 
-async function sendRequestToAdmin(reqDoc) {
-    if (!ADMIN_ID) return;
-    const res = await sendTelegramMessage(ADMIN_ID, adminRequestText(reqDoc), approveRejectKeyboard(reqDoc.reqId));
-    if (res && res.ok && res.result && res.result.message_id) {
-        await PendingRequest.updateOne({ reqId: reqDoc.reqId }, { $set: { adminMsgId: res.result.message_id } });
-    }
-}
+// ---------- TAP ----------
+app.post('/api/tap', auth, wrap(async (req, res) => {
+    const id = req.user.id;
+    const taps = Math.floor(Number(req.body.taps));
+    if (!Number.isFinite(taps) || taps < 1 || taps > 60) return res.json({ ok: false, error: 'Invalid request' });
 
-// ================== PLAN EXPIRY BACKGROUND JOB ==================
-setInterval(async () => {
-    try {
-        const currentTime = Date.now();
-        const expiredUsers = await User.find({
-            planActive: true,
-            planExpiryDate: { $gt: 0, $lte: currentTime }
-        });
-
-        const jobPrice = expiredUsers.length ? await getTrxPrice() : 0;
-        for (let u of expiredUsers) {
-            expireUserPlan(u, currentTime, jobPrice);
-            await u.save();
-
-            sendTelegramMessage(
-                u.id,
-                `❌ <b>Plan Expired:</b> Your mining plan has expired. Please renew your plan to keep earning 🚀`
-            );
-        }
-    } catch (err) {
-        console.log("Background Plan Expiry Error:", err);
-    }
-}, 5 * 60 * 1000);
-
-function getPlanDaysFormat(user) {
-    if (!user.planActive || user.ghs <= 0) {
-        return "N/A";
-    }
-
-    let startTimestamp = user.planStartDate;
-    if (!startTimestamp || startTimestamp === 0) {
-        if (user.deposits && Array.isArray(user.deposits)) {
-            const paidDep = user.deposits.find(d => d.status === 'PAID');
-            if (paidDep && paidDep.date) {
-                let parsedTime = Date.parse(paidDep.date);
-                if (!isNaN(parsedTime)) {
-                    startTimestamp = parsedTime;
-                }
-            }
-        }
-    }
-    if (!startTimestamp || startTimestamp === 0) {
-        startTimestamp = Date.now();
-    }
-
-    const now = Date.now();
-    const elapsed = now - startTimestamp;
-    let daysPassed = Math.floor(elapsed / (1000 * 60 * 60 * 24)) + 1;
-    if (daysPassed > 10) daysPassed = 10;
-    if (daysPassed < 1) daysPassed = 1;
-
-    return `${daysPassed}/10 Days`;
-}
-
-function setRequestStatus(list, reqId, pendingNames, newStatus) {
-    let idx = list.findIndex(x => String(x.id) === String(reqId));
-    if (idx !== -1) {
-        list[idx].status = newStatus;
-    } else {
-        let p = list.find(x => pendingNames.includes(x.status));
-        if (p) p.status = newStatus;
-    }
-}
-
-function reqTrx(reqDoc) {
-    const t = Number(reqDoc.trxAmount);
-    if (t > 0) return t;
-    return parseFloat(reqDoc.amount) || 0;
-}
-
-async function payReferralCommissions(depositUser, usdtAmount) {
-    const rates = [0.15, 0.03, 0.01];
-    let current = depositUser;
-    const trxPrice = await getTrxPrice();
-    const depositingUserId = depositUser.id;
-    const seenUsers = new Set([depositingUserId]);
-
-    for (let lvl = 1; lvl <= 3; lvl++) {
-        if (!current.referredBy) break;
-        const refUser = await User.findOne({ id: current.referredBy });
-        if (!refUser) break;
-        if (seenUsers.has(refUser.id)) break;      // never pay a loop
-        seenUsers.add(refUser.id);
-
-        const commUsdt = usdtAmount * rates[lvl - 1];
-        const commTrx = commUsdt / trxPrice;
-
-        refUser.balance += commTrx;
-        refUser.refEarnings[`level${lvl}`] = (refUser.refEarnings[`level${lvl}`] || 0) + commTrx;
-        refUser.markModified('refEarnings');
-
-        if (!refUser.referrals[`level${lvl}`]) {
-            refUser.referrals[`level${lvl}`] = [];
-        }
-
-        let refList = refUser.referrals[`level${lvl}`];
-        let existingRefIndex = refList.findIndex(r => (typeof r === 'string' ? r === depositingUserId : r.id === depositingUserId));
-
-        if (existingRefIndex !== -1) {
-            if (typeof refList[existingRefIndex] === 'string') {
-                refList[existingRefIndex] = {
-                    id: depositingUserId,
-                    joinedDate: 'Active',
-                    bonusEarned: commTrx
-                };
-            } else {
-                refList[existingRefIndex].bonusEarned = (Number(refList[existingRefIndex].bonusEarned) || 0) + commTrx;
-            }
-        } else {
-            refList.push({
-                id: depositingUserId,
-                joinedDate: 'Active',
-                bonusEarned: commTrx
-            });
-        }
-        refUser.markModified(`referrals.level${lvl}`);
-
-        await refUser.save();
-
-        sendTelegramMessage(
-            refUser.id,
-            `🎁 Received +${commTrx.toFixed(4)} TRX ($${commUsdt.toFixed(2)} USDT) (${rates[lvl - 1] * 100}% Level ${lvl} Referral Commission)!`
-        );
-
-        current = refUser;
-    }
-}
-
-async function approveRequest(reqDoc, u, reqId) {
-    if (reqDoc.type === 'deposit' && u) {
-        const depAmount = reqDoc.usdtAmount ? Number(reqDoc.usdtAmount) : 1;
-
-        setRequestStatus(u.deposits, reqId, ['PENDING'], 'PAID');
-        u.markModified('deposits');
+    const r = await withLock(id, async () => {
+        const u = await User.findOne({ id });
+        if (!u || !u.isVerified) return { error: 'Please verify channels first.' };
+        const g = await guardCached(u);
+        if (g) return { error: g };
 
         const now = Date.now();
-        settleAccrual(u, now, await getTrxPrice());
+        const t = tapState(u);
+        if (t.done >= ROUNDS_PER_DAY) return { error: 'Daily limit reached. Come back tomorrow!', u };
+        if (now < t.next) return { error: 'Wait for the next line.', u };
 
-        const hadPaidPlan = isPaidPlanActive(u, now);
-        u.ghs = hadPaidPlan ? Number(u.ghs) + depAmount : depAmount;
-        u.planActive = true;
-        u.planStartDate = now;
-        u.planExpiryDate = now + PLAN_DURATION_MS;
+        const elapsed = Math.min(now - (u.lastTapAt || 0), 10000);
+        const allowed = Math.floor(elapsed / 1000 * MAX_TPS) + 5;
+        const n = Math.min(taps, allowed, TAP_TARGET - t.line);
+        if (n <= 0) return { u };
 
-        await u.save();
-        await payReferralCommissions(u, depAmount);
+        const newLine = t.line + n;
+        const credit = Math.floor(newLine * ROUND_REWARD / TAP_TARGET) - Math.floor(t.line * ROUND_REWARD / TAP_TARGET);
+        const completed = newLine >= TAP_TARGET;
 
-        sendTelegramMessage(reqDoc.userId, `✅ Your deposit of <b>${esc(reqAmountLabel(reqDoc))}</b> has been approved!\n⚡ +${depAmount} GHS Mining Power added (Valid for 10 Days).\n⛏️ Mining is now active. Collect your profit anytime from the app.`);
-    } else if (reqDoc.type === 'withdraw' && u) {
-        setRequestStatus(u.withdrawals, reqId, ['PENDING', 'PEND1NG'], 'PAID');
-        u.markModified('withdrawals');
-        await u.save();
-        sendTelegramMessage(reqDoc.userId, `✅ Your withdrawal of <b>${esc(reqAmountLabel(reqDoc))}</b> has been approved and sent!`);
+        const upd = await User.findOneAndUpdate(
+            { id },
+            {
+                $set: {
+                    tapDay: utcDay(now),
+                    tapDone: completed ? t.done + 1 : t.done,
+                    tapLine: completed ? 0 : newLine,
+                    tapNext: completed ? now + COOLDOWN : t.next,
+                    lastTapAt: now
+                },
+                $inc: { balance: credit }
+            },
+            { new: true }
+        );
+        if (credit > 0) await logTap(id, credit);
+        return { u: upd };
+    });
+
+    if (r.error) return res.json({ ok: false, error: r.error, ...(r.u ? { data: await userView(r.u) } : {}) });
+    res.json({ ok: true, data: await userView(r.u) });
+}));
+
+// ---------- DAILY CHECK-IN (7 din streak = 1,000,000 $CAT) ----------
+app.post('/api/checkin', auth, wrap(async (req, res) => {
+    const u0 = req.user;
+    if (!u0.isVerified) return res.json({ ok: false, error: 'Please verify channels first.' });
+    const guard = await guardCached(u0);
+    if (guard) return res.json({ ok: false, error: guard });
+
+    const r = await withLock(u0.id, async () => {
+        const u = await User.findOne({ id: u0.id });
+        const now = Date.now(), today = dayKey(now), yest = dayKey(now - 864e5);
+        if (u.ckLast === today) return { error: 'Already checked in today. Come back tomorrow!', u };
+        const day = (u.ckLast === yest && (Number(u.ckDay) || 0) < 7) ? (Number(u.ckDay) || 0) + 1 : 1;
+        const amt = CHECKIN_ZEX[day - 1];
+        const done = await User.findOneAndUpdate(
+            { id: u.id, ckLast: { $ne: today } },
+            { $set: { ckDay: day, ckLast: today }, $inc: { balance: amt } },
+            { new: true }
+        );
+        if (!done) return { error: 'Already checked in today. Come back tomorrow!', u };
+        logTx(u.id, 'checkin', 'zex', amt);
+        return { u: done, day, amt };
+    });
+    if (r.error) return res.json({ ok: false, error: r.error, data: await userView(r.u) });
+    res.json({ ok: true, reward: r.amt / U, day: r.day, data: await userView(r.u) });
+}));
+
+// ---------- TELEGRAM TASKS (tg2 + tg3) ----------
+app.post('/api/task', auth, wrap(async (req, res) => {
+    const u = req.user;
+    const taskId = String(req.body.taskId || '');
+    const task = TG_TASKS[taskId];
+    if (!task) return res.json({ ok: false, error: 'Invalid task' });
+    if (!u.isVerified) return res.json({ ok: false, error: 'Please verify channels first.' });
+
+    const m = await isMember(task.id, u.id);
+    if (m === null) return res.json({ ok: false, error: 'Could not verify right now, please try again shortly' });
+    if (!m) return res.json({ ok: false, error: 'Please join the channel first!' });
+
+    const key = `tasks.${taskId}`;
+    const done = await User.findOneAndUpdate(
+        { id: u.id, [key]: { $ne: true } },
+        { $set: { [key]: true }, $inc: { balance: TASK_REWARD } },
+        { new: true }
+    );
+    if (!done) return res.json({ ok: false, error: 'Task already claimed.' });
+    logTx(u.id, 'task', 'zex', TASK_REWARD);
+    res.json({ ok: true, data: await userView(done) });
+}));
+
+// ---------- WATCH ADS: start / claim ----------
+app.post('/api/ad/start', auth, wrap(async (req, res) => {
+    const u = req.user;
+    if (!u.isVerified) return res.json({ ok: false, error: 'Please verify channels first.' });
+    const guard = await telegramGuard(u);
+    if (guard) return res.json({ ok: false, error: guard });
+
+    const tok = crypto.randomBytes(16).toString('hex');
+    await User.updateOne({ id: u.id }, { $set: { adTok: tok, adTokAt: Date.now() } });
+    res.json({ ok: true, token: tok, reward: AD_REWARD / U, minWatch: AD_MIN_WATCH_MS });
+}));
+
+app.post('/api/ad/claim', auth, wrap(async (req, res) => {
+    const u = req.user;
+    const tok = String(req.body.token || '');
+    if (!tok || tok.length > 64) return res.json({ ok: false, error: 'Invalid ad session.' });
+    const guard = await telegramGuard(u);
+    if (guard) return res.json({ ok: false, error: guard });
+
+    const now = Date.now(), today = utcDay(now);
+    const sameDay = u.adsDay === today;
+    const update = {
+        $set: Object.assign({ adTok: '', adLastClaim: now }, sameDay ? {} : { adsDay: today, adsToday: 1 }),
+        $inc: Object.assign({ balance: AD_REWARD, adsWatched: 1 }, sameDay ? { adsToday: 1 } : {})
+    };
+    const done = await User.findOneAndUpdate(
+        { id: u.id, adTok: tok, adTokAt: { $lte: now - AD_MIN_WATCH_MS, $gte: now - AD_TOKEN_TTL_MS } },
+        update,
+        { new: true }
+    );
+    if (!done) {
+        const f = await User.findOne({ id: u.id }).select('adTok adTokAt').lean();
+        let msg = 'Ad was not completed. Please try again.';
+        if (!f || f.adTok !== tok) msg = 'Invalid or expired ad session. Please tap Open again.';
+        else {
+            const watched = now - (Number(f.adTokAt) || 0);
+            if (watched < AD_MIN_WATCH_MS) msg = `Too early: watch the full ad. ${Math.ceil((AD_MIN_WATCH_MS - watched) / 1000)}s remaining.`;
+            else if (watched > AD_TOKEN_TTL_MS) msg = 'Ad session expired. Please tap Open again.';
+        }
+        return res.json({ ok: false, error: msg });
     }
+    logTx(u.id, 'ad', 'zex', AD_REWARD);
+    res.json({ ok: true, data: await userView(done), reward: AD_REWARD / U, rewardZex: AD_REWARD / U });
+}));
+
+// ---------- YOUTUBE TASKS (Open -> Submit -> Claim) ----------
+async function ytSubmit(req, res) {
+    const u = req.user;
+    const taskId = String(req.body.taskId || '');
+    if (!YT_TASKS.includes(taskId)) return res.json({ ok: false, error: 'Invalid task' });
+    const guard = await telegramGuard(u);
+    if (guard) return res.json({ ok: false, error: guard });
+    if (u.tasks && u.tasks[taskId]) return res.json({ ok: false, error: 'Task already claimed.' });
+
+    const existing = await PendingClaim.findOne({ userId: u.id });
+    if (existing) {
+        if (existing.task === taskId) return res.json({ ok: true, alreadySubmitted: true, data: await userView(u) });
+        return res.json({ ok: false, error: 'Please claim your pending reward first.', data: await userView(u) });
+    }
+    try { await PendingClaim.create({ userId: u.id, task: taskId, createdAt: Date.now() }); }
+    catch (e) { return res.json({ ok: false, error: 'Please claim your pending reward first.' }); }
+    res.json({ ok: true, data: await userView(u) });
+}
+async function ytClaim(req, res) {
+    const u = req.user;
+    const guard = await telegramGuard(u);
+    if (guard) return res.json({ ok: false, error: guard });
+
+    const pending = await PendingClaim.findOne({ userId: u.id });
+    if (!pending) return res.json({ ok: false, error: 'Submit the task first' });
+    const wait = pending.createdAt + YT_CLAIM_DELAY - Date.now();
+    if (wait > 0) return res.json({ ok: false, error: `Please wait ${Math.ceil(wait / 1000)}s and try again.` });
+
+    const pr = await PendingClaim.findOneAndDelete({ userId: u.id, task: pending.task });
+    if (!pr) return res.json({ ok: false, error: 'Submit the task first' });
+
+    const key = `tasks.${pr.task}`;
+    const done = await User.findOneAndUpdate(
+        { id: u.id, [key]: { $ne: true } },
+        { $set: { [key]: true }, $inc: { balance: TASK_REWARD } },
+        { new: true }
+    );
+    if (!done) return res.json({ ok: false, error: 'Task already claimed.' });
+    logTx(u.id, 'task', 'zex', TASK_REWARD);
+    res.json({ ok: true, data: await userView(done) });
+}
+app.post('/api/yt/submit', auth, wrap(ytSubmit));
+app.post('/api/yt/claim', auth, wrap(ytClaim));
+
+// ---------- CONVERT ($CAT -> USDT / SHIB / BabyDoge) ----------
+// Server apni live price snapshot se calculate karta hai. Atomic: -CAT, +coin.
+app.post('/api/convert', auth, wrap(async (req, res) => {
+    const u = req.user;
+    if (!rl('cv:' + u.id, 20, 60000)) return res.json({ ok: false, error: 'Too many attempts. Please wait a minute.' });
+    if (!u.isVerified) return res.json({ ok: false, error: 'Please verify channels first.' });
+
+    const c = String(req.body.coin || '');
+    if (!WD_COINS.includes(c)) return res.json({ ok: false, error: 'Invalid coin' });
+    if (!pxFresh()) return res.json({ ok: false, error: 'Live price unavailable. Please try again.' });
+
+    const zMicro = Math.floor(Number(req.body.zex) * 100 + 1e-9) * 10000;     // 2 decimal tak
+    if (!Number.isFinite(zMicro) || zMicro <= 0) return res.json({ ok: false, error: 'Enter a valid $CAT amount' });
+
+    const q = req.body.quote;
+    if (q && Number(q.coin) > 0 && Math.abs(Number(q.coin) - PX[c]) / PX[c] > 0.02) {
+        return res.json({ ok: false, error: 'Price changed. Please try again.' });
+    }
+
+    const amt = c === 'babydoge' ? zMicro : Math.floor(zMicro * PX.babydoge / PX[c]);
+    if (!(amt > 0)) return res.json({ ok: false, error: 'Amount too small' });
+
+    const done = await User.findOneAndUpdate(
+        { id: u.id, balance: { $gte: zMicro } },
+        { $inc: { balance: -zMicro, ['bal.' + c]: amt } },
+        { new: true }
+    );
+    if (!done) return res.json({ ok: false, error: 'Insufficient $CAT balance' });
+
+    logTx(u.id, 'convert', 'zex', zMicro, { dir: 'out', from: { coin: 'zex', amount: zMicro }, to: { coin: c, amount: amt } });
+    res.json({ ok: true, result: { zex: zMicro / U, coin: c, amount: amt / U }, data: await userView(done) });
+}));
+
+// ---------- WITHDRAW (user coin select karta hai; usi coin ka balance + address) ----------
+const adminButtons = reqId => ({ inline_keyboard: [[{ text: '✅ Approve', callback_data: `approve_${reqId}` }, { text: '❌ Reject', callback_data: `reject_${reqId}` }]] });
+
+async function notifyAdminRequest(reqId, user, coin, amt, address) {
+    let st = '';
+    try { st = '\n' + statsLine(await userStats(user.id)); } catch (e) { console.log('userStats error:', e.message); }
+    await sendMsg(ADMIN_ID,
+        `📤 <b>New Withdraw Request</b>\n\n` +
+        `👤 User: <b>${esc(user.username || 'User')}</b>\n` +
+        `🆔 User ID: <code>${esc(user.id)}</code>\n` +
+        `🪙 Coin: <b>${COINS[coin].sym}</b>\n` +
+        `💰 Amount: <b>${fmtC(amt, coin)} ${COINS[coin].sym}</b>\n` +
+        `🌐 Network: ${COINS[coin].net}\n` +
+        `🏦 Address: <code>${esc(address)}</code>` + st,
+        adminButtons(reqId)
+    );
 }
 
-async function rejectRequest(reqDoc, u, reqId) {
-    if (reqDoc.type === 'deposit' && u) {
-        setRequestStatus(u.deposits, reqId, ['PENDING'], 'DECLINED');
-        u.markModified('deposits');
-        await u.save();
-        sendTelegramMessage(reqDoc.userId, `❌ Your deposit request was declined.`);
-    } else if (reqDoc.type === 'withdraw' && u) {
-        u.balance += reqTrx(reqDoc);
-        setRequestStatus(u.withdrawals, reqId, ['PENDING', 'PEND1NG'], 'DECLINED');
-        u.markModified('withdrawals');
-        await u.save();
-        sendTelegramMessage(reqDoc.userId, `❌ Your withdrawal request was declined and funds refunded.`);
-    }
+// Group post: withdraw request (pending) ya paid
+function groupPost(kind, pr, username, txHash) {
+    const paid = kind === 'paid';
+    return sendMsg(PAYMENT_GROUP.id,
+        (paid ? `✅ <b>New Payment Sent!</b>` : `📤 <b>New Withdrawal Request</b>`) + `\n\n` +
+        `👤 User: <b>${esc(username || 'User')}</b>\n` +
+        `🆔 ID: <code>${esc(pr.userId)}</code>\n` +
+        `🪙 Coin: <b>${COINS[pr.coin].sym}</b>\n` +
+        `💰 Amount: <b>${fmtC(pr.amount, pr.coin)} ${COINS[pr.coin].sym}</b>\n` +
+        `🌐 Network: ${COINS[pr.coin].net}\n` +
+        `🏦 Address: <code>${esc(pr.address)}</code>\n` +
+        (paid && txHash ? `🧾 BSC Hash: <code>${esc(txHash)}</code>\n🔗 <a href="https://bscscan.com/tx/${esc(txHash)}">View on BscScan</a>\n` : '') +
+        (paid ? `✅ Status: <b>Paid</b>` : `⏳ Status: <b>Pending</b>`) +
+        `\n\n🚀 Earn free ${COIN} with @${BOT_USERNAME}`
+    ).then(r => { if (!r.ok) console.log('Group post failed:', r.description || ''); return r; });
 }
 
-async function closeRequest(reqDoc, u, reqId) {
-    if (reqDoc.type === 'deposit' && u) {
-        setRequestStatus(u.deposits, reqId, ['PENDING'], 'CLOSED');
-        u.markModified('deposits');
-        await u.save();
-    } else if (reqDoc.type === 'withdraw' && u) {
-        u.balance += reqTrx(reqDoc);
-        setRequestStatus(u.withdrawals, reqId, ['PENDING', 'PEND1NG'], 'CLOSED');
-        u.markModified('withdrawals');
-        await u.save();
-        sendTelegramMessage(reqDoc.userId, `ℹ️ Your withdrawal request was closed and funds refunded.`);
-    }
-}
+app.post('/api/withdraw', auth, wrap(async (req, res) => {
+    const u = req.user;
+    if (!rl('wd:' + u.id, 5, 60000)) return res.json({ ok: false, error: 'Too many attempts. Please wait a minute.' });
 
-// One single place that handles approve / reject / close (used by BOT buttons and ADMIN PANEL)
-async function processRequest(reqId, action, tgMsgId = null) {
-    const reqDoc = await PendingRequest.findOneAndDelete({ reqId });
-    if (!reqDoc) return { ok: false, message: "Request already handled!" };
+    const coin = String(req.body.coin || '');
+    if (!WD_COINS.includes(coin)) return res.json({ ok: false, error: 'Invalid coin' });
+    const amt = toMicro(req.body.amount);
+    const address = String(req.body.address || '').trim();
 
+    if (!u.isVerified) return res.json({ ok: false, error: 'Please verify channels first.' });
+    if (!/^0x[a-fA-F0-9]{40}$/.test(address)) return res.json({ ok: false, error: 'Invalid wallet address' });
+
+    const mn = minWdMicro(coin);
+    if (!mn) return res.json({ ok: false, error: 'Live price unavailable. Please try again.' });
+    if (!Number.isFinite(amt) || amt < mn) return res.json({ ok: false, error: `Minimum withdrawal is ${fmtC(mn, coin)} ${COINS[coin].sym}` });
+
+    const refCount = await User.countDocuments({ referredBy: u.id, isVerified: true });
+    if (refCount < MIN_REFS) return res.json({ ok: false, error: `You need at least ${MIN_REFS} verified referrals to withdraw. You have ${refCount}.` });
+
+    const adsDone = Number(u.adsWatched) || 0;
+    if (adsDone < MIN_ADS) return res.json({ ok: false, error: `Watch at least ${MIN_ADS} ads before withdraw. You watched ${adsDone}.` });
+
+    const guard = await telegramGuard(u);
+    if (guard) return res.json({ ok: false, error: guard });
+
+    if (getBal(u, coin) < amt) return res.json({ ok: false, error: `Insufficient ${COINS[coin].sym} balance` });
+
+    try { await User.updateOne({ id: u.id }, { $set: { wallet: address.toLowerCase() } }); } catch (e) { /* ignore */ }
+
+    const reqId = 'wd_' + crypto.randomBytes(6).toString('hex');
+    try { await PendingRequest.create({ reqId, userId: u.id, coin, amount: amt, address }); }
+    catch (e) { return res.json({ ok: false, error: 'You already have a pending withdrawal request.' }); }
+
+    const f = balField(coin);
+    let upd;
     try {
-        const u = await User.findOne({ id: reqDoc.userId });
-        if (!u) throw new Error("User not found");
-
-        let statusLine;
-        if (action === 'approve') {
-            await approveRequest(reqDoc, u, reqId);
-            statusLine = '✅ <b>APPROVED</b>';
-        } else if (action === 'reject') {
-            await rejectRequest(reqDoc, u, reqId);
-            statusLine = '❌ <b>REJECTED</b>';
-        } else if (action === 'close') {
-            await closeRequest(reqDoc, u, reqId);
-            statusLine = '🚫 <b>CLOSED</b>';
-        } else {
-            throw new Error("Unknown action");
-        }
-
-        const msgId = tgMsgId || reqDoc.adminMsgId;
-        if (msgId && ADMIN_ID) {
-            await editTelegramMessage(ADMIN_ID, msgId, adminRequestText(reqDoc, statusLine));
-        }
-        return { ok: true, message: "Action executed successfully!" };
-    } catch (err) {
-        console.log("processRequest error:", err);
-        // put the request back so the admin can try again
-        try {
-            const o = reqDoc.toObject();
-            delete o._id; delete o.__v;
-            await PendingRequest.create(o);
-        } catch (e2) { console.log("Re-queue error:", e2); }
-        return { ok: false, message: "Error: " + err.message };
+        upd = await User.findOneAndUpdate(
+            { id: u.id, [f]: { $gte: amt } },
+            {
+                $inc: { [f]: -amt },
+                $push: { withdrawals: { $each: [{ id: reqId, coin, amount: fromMicro(amt), address, status: 'PENDING', date: new Date().toISOString() }], $position: 0 } }
+            },
+            { new: true }
+        );
+    } catch (e) {
+        await PendingRequest.deleteOne({ reqId });
+        throw e;
     }
-}
-
-// ================== REFERRAL REGISTER (3 LEVELS) ==================
-// The referrer must exist and must not be somebody in this user's own downline (no loops)
-async function referrerIsValid(userId, referrerId) {
-    userId = String(userId); referrerId = String(referrerId || '');
-    if (!referrerId || referrerId === userId) return false;
-    const ref = await User.findOne({ id: referrerId }, 'id referredBy');
-    if (!ref) return false;
-    let cur = ref.referredBy, hops = 0;
-    while (cur && hops < 10) {
-        if (String(cur) === userId) return false;
-        const up = await User.findOne({ id: String(cur) }, 'referredBy');
-        if (!up) break;
-        cur = up.referredBy;
-        hops++;
+    if (!upd) {
+        await PendingRequest.deleteOne({ reqId });
+        return res.json({ ok: false, error: `Insufficient ${COINS[coin].sym} balance` });
     }
-    return true;
+
+    await logTx(u.id, 'withdraw', coin, amt, { dir: 'out', status: 'PENDING', reqId });
+    const view = await userView(upd);
+    res.json({ ok: true, data: view });
+
+    // Admin ko request + group me post (response ke baad, user ko wait nahi)
+    notifyAdminRequest(reqId, u, coin, amt, address).catch(e => console.log('notifyAdminRequest error:', e.message));
+    if (POST_ON_REQUEST) groupPost('request', { userId: u.id, coin, amount: amt, address }, u.username).catch(() => {});
+}));
+
+// ---------- WITHDRAW RESOLVE ----------
+async function markPaid(pr, txHash) {
+    const set = { 'withdrawals.$[w].status': 'PAID' };
+    if (txHash) set['withdrawals.$[w].tx'] = txHash;
+    const paidUser = await User.findOneAndUpdate(
+        { id: pr.userId },
+        { $set: set },
+        { arrayFilters: [{ 'w.id': pr.reqId }], new: true }
+    );
+    await Tx.updateOne({ reqId: pr.reqId }, { $set: { status: 'PAID' } }).catch(() => {});
+    sendMsg(pr.userId, `✅ Your withdrawal of <b>${fmtC(pr.amount, pr.coin)} ${COINS[pr.coin].sym}</b> has been paid!` +
+        (txHash ? `\n🔗 <a href="https://bscscan.com/tx/${esc(txHash)}">View transaction</a>` : ''));
+    groupPost('paid', pr, paidUser && paidUser.username, txHash);
 }
 
-// A referrer can only be attached to a fresh account: no referrer yet, no deposits, no team of its own
-function canAttachReferrer(user) {
-    if (user.referredBy) return false;
-    if (user.deposits && user.deposits.length) return false;
-    const r = user.referrals || {};
-    if ((r.level1 && r.level1.length) || (r.level2 && r.level2.length) || (r.level3 && r.level3.length)) return false;
-    return true;
-}
+async function resolveWithdraw(reqId, approve) {
+    const pr = await PendingRequest.findOneAndDelete({ reqId: String(reqId) });
+    if (!pr) return { ok: false, message: 'Request already handled / not found' };
+    const coin = COINS[pr.coin] ? pr.coin : 'babydoge';
+    const full = { reqId: String(reqId), userId: pr.userId, coin, amount: pr.amount, address: pr.address };
 
-async function registerReferral(user) {
-    try {
-        if (!user || !user.referredBy) return;
-        const chatId = String(user.id);
-        let currentRefId = String(user.referredBy);
-
-        for (let lvl = 1; lvl <= 3; lvl++) {
-            if (!currentRefId || currentRefId === chatId) break;
-            const refUser = await User.findOne({ id: currentRefId });
-            if (!refUser) break;
-
-            const key = `level${lvl}`;
-            if (!refUser.referrals) refUser.referrals = { level1: [], level2: [], level3: [] };
-            if (!Array.isArray(refUser.referrals[key])) refUser.referrals[key] = [];
-
-            const exists = refUser.referrals[key].some(r => (typeof r === 'string' ? r === chatId : r.id === chatId));
-            if (!exists) {
-                refUser.referrals[key].push({ id: chatId, joinedDate: 'Active', joinedAt: Date.now(), bonusEarned: 0 });
-                refUser.markModified(`referrals.${key}`);
-                await refUser.save();
-                sendTelegramMessage(refUser.id, `🎁 <b>New Level ${lvl} Referral Joined!</b>\n${esc(user.username || 'User')} · ID: <code>${esc(chatId)}</code>`);
-            }
-            currentRefId = refUser.referredBy ? String(refUser.referredBy) : null;
-        }
-    } catch (err) {
-        console.log('registerReferral error:', err);
+    if (approve) {
+        // Manual system: admin pehle khud payment bhejta hai, phir Approve dabata hai
+        await markPaid(full, null);
+    } else {
+        await User.updateOne(
+            { id: pr.userId },
+            { $set: { 'withdrawals.$[w].status': 'DECLINED' }, $inc: { [balField(coin)]: pr.amount } },
+            { arrayFilters: [{ 'w.id': String(reqId) }] }
+        );
+        await Tx.updateOne({ reqId: String(reqId) }, { $set: { status: 'DECLINED' } }).catch(() => {});
+        logTx(pr.userId, 'refund', coin, pr.amount);
+        sendMsg(pr.userId, `❌ Your withdrawal of <b>${fmtC(pr.amount, coin)} ${COINS[coin].sym}</b> was declined and the amount was refunded.`);
     }
+    return { ok: true, pr: full };
 }
 
-// ================== TELEGRAM WEBHOOK ==================
-
-async function handleWebhookLogic(req, res) {
-    const update = req.body || {};
+// ---------- TELEGRAM WEBHOOK ----------
+app.post('/api/webhook', async (req, res) => {
+    if (req.headers['x-telegram-bot-api-secret-token'] !== WEBHOOK_SECRET) return res.sendStatus(403);
     res.sendStatus(200);
-
     try {
-        if (update.message) {
+        const update = req.body;
+        if (update.message && update.message.text !== undefined) {
             const msg = update.message;
             const chatId = String(msg.chat.id);
             const text = msg.text || '';
+            if (msg.chat.type !== 'private') return;
 
-            let user = await User.findOne({ id: chatId });
-            if (user && user.isBanned) {
-                await sendTelegramMessage(chatId, "⚠️ <b>Access Denied:</b> Your account has been banned by the admin.");
-                return;
-            }
+            const known = await User.findOne({ id: chatId });
+            if (known && known.isBanned) return sendMsg(chatId, '⚠️ <b>Access Denied:</b> Your account has been banned.');
 
             if (text.startsWith('/start')) {
-                let referrerId = null;
-                const match = text.match(/\/start\s+(?:ref[_-]?)?(\d+)/i);
-                if (match && match[1]) {
-                    referrerId = String(match[1]).trim();
+                const m = text.match(/^\/start(?:@\w+)?\s+(?:ref_?)?(\d{1,20})\s*$/i);
+                let referrer = m ? m[1] : null;
+                if (referrer === chatId) referrer = null;
+                if (referrer && !(await User.exists({ id: referrer }))) {
+                    console.log('Referral: referrer not found in DB', referrer);
+                    referrer = null;
                 }
-
-                if (!user) {
-                    const okRef = (referrerId && await referrerIsValid(chatId, referrerId)) ? referrerId : null;
-                    user = new User({
-                        id: chatId,
-                        username: msg.from.username ? `@${msg.from.username}` : (msg.from.first_name || 'User'),
-                        referredBy: okRef
-                    });
-                    await user.save();
-                } else {
-                    let currentUsername = msg.from.username ? `@${msg.from.username}` : (msg.from.first_name || 'User');
-                    if (user.username !== currentUsername) {
-                        user.username = currentUsername;
-                        await user.save();
-                    }
-                    if (referrerId && canAttachReferrer(user) && await referrerIsValid(chatId, referrerId)) {
-                        user.referredBy = referrerId;
-                        await user.save();
-                    }
+                const name = displayName(msg.from);
+                let user;
+                try {
+                    user = await User.findOneAndUpdate({ id: chatId }, { $set: { username: name } },
+                        { upsert: true, new: true, setDefaultsOnInsert: true });
+                } catch (e) {
+                    if (e && e.code === 11000) user = await User.findOneAndUpdate({ id: chatId }, { $set: { username: name } }, { new: true });
+                    else throw e;
                 }
-
-                if (user.referredBy) {
-                    await registerReferral(user);
+                if (referrer && user && !user.referredBy && !user.isVerified) {
+                    await User.updateOne({ id: chatId, referredBy: null }, { $set: { referredBy: referrer } });
+                    console.log(`Referral linked: ${chatId} <- ${referrer}`);
                 }
-
-                const welcomeCaption =
-`🎉 <b>Welcome to TRON RICH 🔥!</b>
-
-<i>Mine TRX &amp; Crypto, invite friends and withdraw instantly.</i>
-
-⛏️ Start mining with free power
-🎁 Buy plans &amp; earn daily profit
-👥 Invite friends &amp; earn 3-level commission
-💸 Withdraw straight to your wallet
-
-👇 <b>Join our official channel below!</b>`;
-                const startPhotoUrl = "https://cryptologos.cc/logos/tron-trx-logo.png?v=032";
-
-                const webAppMarkup = {
-                    inline_keyboard: [
-                        [{ text: "📢 Join Official Channel", url: "https://t.me/unitedPay115" }]
-                    ]
-                };
-
-                await sendTelegramPhoto(chatId, startPhotoUrl, welcomeCaption, webAppMarkup);
-
-            } else if (/^\/admin(@\w+)?$/i.test(text.trim())) {
-                const fromId = String((msg.from && msg.from.id) || chatId);
-                if (fromId === ADMIN_ID) {
-                    const baseUrl = String(process.env.RENDER_EXTERNAL_URL || 'https://unitedpay.onrender.com').replace(/\/+$/, '');
-                    await sendTelegramMessage(chatId, `👑 <b>TRON RICH Admin Access</b>\n\nClick below to open the login page:`, {
-                        inline_keyboard: [[{ text: "🔐 Admin Login Panel", url: `${baseUrl}/admin/login` }]]
-                    });
-                } else {
-                    await sendTelegramMessage(chatId, `⛔ <b>Admin only.</b>\nYour Telegram ID: <code>${esc(fromId)}</code>`);
-                }
-            } else if (/^\/myid(@\w+)?$/i.test(text.trim())) {
-                await sendTelegramMessage(chatId, `🆔 Your Telegram ID: <code>${esc((msg.from && msg.from.id) || chatId)}</code>`);
+                const kb = [
+                    [{ text: '📢 Official Updates Channel', url: CHANNEL_UPDATES.url }],
+                    [{ text: '💬 Payments Group', url: PAYMENT_GROUP.url }]
+                ];
+                await sendWelcome(chatId, { inline_keyboard: kb });
+            } else if (text === '/admin' && chatId === ADMIN_ID) {
+                await sendMsg(chatId, '👑 <b>$CAT COIN Admin</b>',
+                    PUBLIC_URL ? { inline_keyboard: [[{ text: '🔐 Admin Login Panel', url: `${PUBLIC_URL}/admin/login` }]] } : undefined);
             }
         } else if (update.callback_query) {
-            const query = update.callback_query;
-            const fromId = String(query.from.id);
-            const data = query.data || '';
-            const messageId = query.message ? query.message.message_id : null;
+            const q = update.callback_query;
+            const chatId = String(q.message.chat.id);
+            const data = q.data || '';
+            const m = data.match(/^(approve|reject)_(wd_[a-f0-9]+)$/);
+            if (!m) return;
+            if (chatId !== ADMIN_ID) return tg('answerCallbackQuery', { callback_query_id: q.id, text: 'Unauthorized!' });
 
-            if (data.startsWith('approve_') || data.startsWith('reject_')) {
-                if (fromId !== ADMIN_ID) return answerCallbackQuery(query.id, "Unauthorized!", true);
+            const approve = m[1] === 'approve';
+            const r = await resolveWithdraw(m[2], approve);
+            if (!r.ok) return tg('answerCallbackQuery', { callback_query_id: q.id, text: String(r.message || 'Already handled!').slice(0, 190), show_alert: true });
 
-                const isApprove = data.startsWith('approve_');
-                const reqId = data.slice(isApprove ? 'approve_'.length : 'reject_'.length);
-
-                const result = await processRequest(reqId, isApprove ? 'approve' : 'reject', messageId);
-                return answerCallbackQuery(query.id, result.ok ? (isApprove ? "✅ Approved!" : "❌ Rejected!") : result.message, !result.ok);
-            }
-
-            return answerCallbackQuery(query.id, "");
+            tg('editMessageText', {
+                chat_id: chatId,
+                message_id: q.message.message_id,
+                parse_mode: 'HTML',
+                text: `${approve ? '✅ <b>Approved</b>' : '❌ <b>Rejected</b>'}\nUser ID: ${esc(r.pr.userId)}\nAmount: ${fmtC(r.pr.amount, r.pr.coin)} ${COINS[r.pr.coin].sym}`
+            });
+            tg('answerCallbackQuery', { callback_query_id: q.id, text: 'Done!' });
         }
-    } catch (err) {
-        console.log("Webhook error:", err);
+    } catch (e) {
+        console.log('Webhook error:', e);
     }
-}
-
-app.post(`/api/webhook/${BOT_TOKEN}`, handleWebhookLogic);
-app.post('/webhook', handleWebhookLogic);
-app.post('/api/webhook/*', handleWebhookLogic);
-
-app.get('/health', (req, res) => { res.type('text').send('ok'); });
-
-app.get('/', (req, res) => {
-    res.send(`<h1>TRON RICH Mining Backend Active</h1><p>Please launch via Telegram Bot (@TronRichMiningTg_Bot).</p>`);
 });
 
-// ================== ADMIN PANEL ==================
+// ---------- ADMIN PANEL ----------
+const sessions = new Map();
+const attempts = new Map();
+const parseCookies = h => Object.fromEntries(
+    (h || '').split(';').map(c => c.trim().split('=')).filter(p => p[0]).map(p => [p[0], decodeURIComponent(p.slice(1).join('='))])
+);
+const safeEq = (a, b) => {
+    const x = crypto.createHash('sha256').update(String(a)).digest();
+    const y = crypto.createHash('sha256').update(String(b)).digest();
+    return crypto.timingSafeEqual(x, y);
+};
+
+// ADMIN 2FA (TOTP)
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function b32decode(str) {
+    let bits = '';
+    for (const c of str) { const i = B32.indexOf(c); if (i < 0) return null; bits += i.toString(2).padStart(5, '0'); }
+    const bytes = [];
+    for (let i = 0; i + 8 <= bits.length; i += 8) bytes.push(parseInt(bits.slice(i, i + 8), 2));
+    return Buffer.from(bytes);
+}
+function b32encode(buf) {
+    let bits = '', out = '';
+    for (const b of buf) bits += b.toString(2).padStart(8, '0');
+    for (let i = 0; i < bits.length; i += 5) out += B32[parseInt(bits.slice(i, i + 5).padEnd(5, '0'), 2)];
+    return out;
+}
+function totpAt(key, step) {
+    const buf = Buffer.alloc(8);
+    buf.writeBigUInt64BE(BigInt(step));
+    const h = crypto.createHmac('sha1', key).update(buf).digest();
+    const o = h[h.length - 1] & 15;
+    const n = ((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
+    return String(n % 1000000).padStart(6, '0');
+}
+const ADMIN_TOTP_SECRET = (process.env.ADMIN_TOTP_SECRET || '').replace(/[\s=-]/g, '').toUpperCase();
+if (ADMIN_TOTP_SECRET && !(b32decode(ADMIN_TOTP_SECRET) || []).length) {
+    console.error('❌ ADMIN_TOTP_SECRET invalid (base32 A-Z, 2-7 hona chahiye).');
+    process.exit(1);
+}
+const TOTP_ON = !!ADMIN_TOTP_SECRET;
+const setupSecret = b32encode(crypto.randomBytes(20));
+let lastTotpStep = 0;
+function verifyTotp(secret, code) {
+    const key = b32decode(secret);
+    code = String(code || '').replace(/\s/g, '');
+    if (!key || !key.length || !/^\d{6}$/.test(code)) return false;
+    const cur = Math.floor(Date.now() / 30000);
+    for (let d = -1; d <= 1; d++) {
+        const st = cur + d;
+        if (st > lastTotpStep && safeEq(totpAt(key, st), code)) { lastTotpStep = st; return true; }
+    }
+    return false;
+}
+
+function checkAdmin(req, res, next) {
+    const t = parseCookies(req.headers.cookie).admin_session;
+    if (t && sessions.has(t) && sessions.get(t) > Date.now()) return next();
+    if (req.method === 'GET') return res.redirect('/admin/login');
+    return res.status(401).json({ ok: false, message: 'Not logged in' });
+}
+
 app.get('/admin/login', (req, res) => {
-    res.send(`
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Admin Login - TRON RICH</title>
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                * { box-sizing: border-box; font-family: 'Segoe UI', sans-serif; }
-                body { background: #0c0a09; color: #fff; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
-                .login-card { background: #1c1917; border: 1px solid #292524; padding: 30px; border-radius: 16px; width: 90%; max-width: 360px; text-align: center; }
-                h2 { color: #f0b94d; margin-bottom: 20px; }
-                input { width: 100%; padding: 12px; margin-bottom: 12px; background: #0c0a09; border: 1px solid #44403c; color: #fff; border-radius: 8px; }
-                button { width: 100%; padding: 12px; background: #f0b94d; color: #000; font-weight: bold; border: none; border-radius: 8px; cursor: pointer; }
-            </style>
-        </head>
-        <body>
-            <div class="login-card">
-                <h2>🔐 Admin Login</h2>
-                <form action="/admin/login" method="POST">
-                    <input type="text" name="username" placeholder="Username" required>
-                    <input type="password" name="password" placeholder="Password" required>
-                    <button type="submit">Login</button>
-                </form>
-            </div>
-        </body>
-        </html>
-    `);
+    res.send(`<!DOCTYPE html><html><head><title>Admin Login</title><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>*{box-sizing:border-box;font-family:'Segoe UI',sans-serif}body{background:#05080f;color:#fff;display:flex;justify-content:center;align-items:center;height:100vh;margin:0}.c{background:#0c121d;border:1px solid #1d2a40;padding:30px;border-radius:16px;width:90%;max-width:360px;text-align:center}h2{color:#f7b928}input{width:100%;padding:12px;margin-bottom:12px;background:#05080f;border:1px solid #2a3a55;color:#fff;border-radius:8px}button{width:100%;padding:12px;background:#f7b928;color:#241700;font-weight:bold;border:none;border-radius:8px;cursor:pointer}</style></head>
+<body><div class="c"><h2>🔐 $CAT COIN Admin</h2><form action="/admin/login" method="POST"><input name="username" placeholder="Username" required><input type="password" name="password" placeholder="Password" required>${TOTP_ON ? '<input name="code" placeholder="2FA Code (6 digits)" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required>' : ''}<button>Login</button></form></div></body></html>`);
 });
 
 app.post('/admin/login', (req, res) => {
-    const { username, password } = req.body;
-    const ip = req.ip || 'unknown';
-    if (loginBlocked(ip)) {
-        return res.send(`<script>alert('Too many wrong attempts. Try again in 10 minutes.'); window.location.href='/admin/login';</script>`);
-    }
-    if (ADMIN_PASSWORD && username === ADMIN_USERNAME && password === ADMIN_PASSWORD) {
-        delete loginFails[ip];
-        const secure = req.secure ? '; Secure' : '';
-        res.setHeader('Set-Cookie', `admin_session=${makeSession()}; Path=/; HttpOnly; Max-Age=86400; SameSite=Lax${secure}`);
+    const ip = req.ip;
+    const a = attempts.get(ip) || { n: 0, t: Date.now() };
+    if (Date.now() - a.t > 15 * 60 * 1000) { a.n = 0; a.t = Date.now(); }
+    if (a.n >= 5) return res.status(429).send('Too many attempts. Try again in 15 minutes.');
+
+    const { username = '', password = '', code = '' } = req.body;
+    const passOk = safeEq(username, ADMIN_USERNAME) & safeEq(password, ADMIN_PASSWORD);
+    const codeOk = !TOTP_ON || verifyTotp(ADMIN_TOTP_SECRET, code);
+    if (passOk && codeOk) {
+        attempts.delete(ip);
+        const token = crypto.randomBytes(32).toString('hex');
+        sessions.set(token, Date.now() + 24 * 3600 * 1000);
+        res.setHeader('Set-Cookie',
+            `admin_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400${PUBLIC_URL.startsWith('https') ? '; Secure' : ''}`);
         return res.redirect('/admin/dashboard');
     }
-    const f = loginFails[ip] || { count: 0, last: 0 };
-    loginFails[ip] = { count: f.count + 1, last: Date.now() };
-    res.send(`<script>alert('Invalid Credentials!'); window.location.href='/admin/login';</script>`);
+    a.n++;
+    attempts.set(ip, a);
+    res.send(`<script>alert('Invalid Credentials!');location.href='/admin/login'</script>`);
+});
+
+app.get('/admin/2fa-setup', checkAdmin, (req, res) => {
+    const label = encodeURIComponent('CAT COIN Admin');
+    const uri = `otpauth://totp/${label}?secret=${setupSecret}&issuer=${label}&digits=6&period=30`;
+    const body = TOTP_ON
+        ? `<h2>✅ 2FA is ON</h2><p>Login par ab password ke saath authenticator ka 6-digit code lagta hai.</p>`
+        : `<h2>🔐 2FA Setup</h2>
+<p><b>Step 1:</b> Google Authenticator / Authy me "Enter setup key" chuno aur ye key daalo (Time based):</p>
+<p><code style="font-size:16px;word-break:break-all">${setupSecret}</code></p>
+<p>Ya phone par ye link tap karo: <a href="${uri}">Open in Authenticator</a></p>
+<p><b>Step 2:</b> Render → Environment me variable banao:<br><code>ADMIN_TOTP_SECRET</code> = <code>${setupSecret}</code></p>
+<p><b>Step 3:</b> Redeploy karo. Uske baad login par 2FA code maanga jayega.</p>
+<p style="color:#f59e0b">Dhyan: Step 2 karne se pehle ye page band na karo, nahi to key badal jayegi.</p>`;
+    res.send(`<!DOCTYPE html><html><head><title>2FA Setup</title><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>body{background:#05080f;color:#f3f4f6;font-family:'Segoe UI',sans-serif;padding:20px;line-height:1.6}h2{color:#f7b928}code{background:#0c121d;padding:3px 6px;border-radius:6px;color:#f7b928}a{color:#f7b928}</style></head>
+<body>${body}<p><a href="/admin/dashboard">← Back to dashboard</a></p></body></html>`);
 });
 
 app.get('/admin/logout', (req, res) => {
+    const t = parseCookies(req.headers.cookie).admin_session;
+    if (t) sessions.delete(t);
     res.setHeader('Set-Cookie', 'admin_session=; Path=/; HttpOnly; Max-Age=0');
     res.redirect('/admin/login');
 });
 
-app.get('/admin/dashboard', checkAdminAuth, async (req, res) => {
-    const requests = await PendingRequest.find({});
-    const totalUsers = await User.countDocuments();
-    const allUsers = await User.find({});
-    const liveTrxPrice = await getTrxPrice();
+app.get('/admin/dashboard', checkAdmin, wrap(async (req, res) => {
+    const [totalUsers, verified, pending, agg, paidAgg] = await Promise.all([
+        User.countDocuments(),
+        User.countDocuments({ isVerified: true }),
+        PendingRequest.find({}).sort({ _id: -1 }),
+        User.aggregate([{ $group: {
+            _id: null,
+            zex: { $sum: '$balance' },
+            usdt: { $sum: '$bal.usdt' },
+            shib: { $sum: '$bal.shib' },
+            babydoge: { $sum: '$bal.babydoge' },
+            ads: { $sum: '$adsWatched' }
+        } }]),
+        User.aggregate([
+            { $unwind: '$withdrawals' },
+            { $match: { 'withdrawals.status': 'PAID' } },
+            { $group: { _id: '$withdrawals.coin', total: { $sum: '$withdrawals.amount' }, n: { $sum: 1 } } }
+        ])
+    ]);
+    const s = agg[0] || { zex: 0, usdt: 0, shib: 0, babydoge: 0, ads: 0 };
+    const totalAds = Number(s.ads) || 0;
+    const paidBy = {};
+    paidAgg.forEach(p => { paidBy[COINS[p._id] ? p._id : 'babydoge'] = p; });
 
-    let totalPaidOut = 0;
-    let totalGlobalDepositUsdt = 0;
-    let activeDepositUsersCount = 0;
-    let activeDepositUsersList = [];
+    const whi = await tg('getWebhookInfo', {});
+    const wh = whi.ok ? whi.result : {};
+    const q = String(req.query.search || '').trim().slice(0, 64);
+    const found = q ? await User.findOne({ $or: [{ id: q }, { username: q.startsWith('@') ? q : '@' + q }] }) : null;
 
-    allUsers.forEach(u => {
-        let userActualDepositSum = 0;
-        if (u.deposits) {
-            u.deposits.forEach(d => {
-                if (d.status === 'PAID') {
-                    let depUsdtVal = parseFloat(d.usdtAmount || 1);
-                    userActualDepositSum += depUsdtVal;
-                    totalGlobalDepositUsdt += depUsdtVal;
-                }
-            });
-        }
+    const pStats = await Promise.all(pending.map(r =>
+        userStats(r.userId).catch(() => ({ refs: 0, ads: 0, paidCount: 0, by: {} }))
+    ));
+    const cs = c => (COINS[c] ? COINS[c].sym : c);
 
-        if (userActualDepositSum >= 1 && u.planActive !== false) {
-            activeDepositUsersCount++;
-            activeDepositUsersList.push(u);
-        }
+    const reqRows = pending.map((r, i) => `<tr><td>${esc(r.userId)}</td><td><b>${esc(cs(r.coin))}</b></td><td><b>${fmtC(r.amount, r.coin)}</b></td><td>${pStats[i].refs}</td><td>${pStats[i].ads}</td><td>${esc(paidText(pStats[i].by))} (${pStats[i].paidCount})</td><td><code>${esc(r.address)}</code></td>
+<td><button class="b g" data-act="req" data-do="approve" data-id="${esc(r.reqId)}">Approve</button> <button class="b r" data-act="req" data-do="reject" data-id="${esc(r.reqId)}">Reject</button></td></tr>`).join('');
 
-        if (u.withdrawals) {
-            u.withdrawals.forEach(w => {
-                if (w.status === 'PAID') totalPaidOut += parseFloat(w.amount || 0);
-            });
-        }
-    });
-
-    let totalGlobalDepositTrx = totalGlobalDepositUsdt / liveTrxPrice;
-
-    let searchId = req.query.search ? String(req.query.search).trim() : '';
-    let searchedUser = null;
-    let userTotalDepositUsdt = 0;
-    let userTotalWithdrawTrx = 0;
-    let userPaidWithdrawCount = 0;
-    let totalRefEarn = 0;
-
-    if (searchId) {
-        const cleanName = searchId.replace('@', '');
-        searchedUser = await User.findOne({
-            $or: [{ id: searchId }, { username: cleanName }, { username: '@' + cleanName }]
-        });
-
-        if (searchedUser) {
-            if (searchedUser.deposits) {
-                searchedUser.deposits.forEach(d => {
-                    if (d.status === 'PAID') {
-                        userTotalDepositUsdt += parseFloat(d.usdtAmount || 1);
-                    }
-                });
-            }
-            if (searchedUser.withdrawals) {
-                searchedUser.withdrawals.forEach(w => {
-                    if (w.status === 'PAID') {
-                        userTotalWithdrawTrx += parseFloat(w.amount || 0);
-                        userPaidWithdrawCount++;
-                    }
-                });
-            }
-            let l1Earn = searchedUser.refEarnings?.level1 || 0;
-            let l2Earn = searchedUser.refEarnings?.level2 || 0;
-            let l3Earn = searchedUser.refEarnings?.level3 || 0;
-            totalRefEarn = l1Earn + l2Earn + l3Earn;
-        }
+    let userBox = '';
+    if (found) {
+        const ts = tapState(found);
+        const fs = await userStats(found.id).catch(() => ({ refs: 0, by: {} }));
+        userBox = `<div class="box">
+<p>👤 <b>${esc(found.username)}</b> | ID: <code>${esc(found.id)}</code></p>
+<p>💰 $CAT: <b>${fmtC(found.balance, 'zex')}</b> | USDT: <b>${fmtC(found.bal && found.bal.usdt, 'usdt')}</b> | SHIB: <b>${fmtC(found.bal && found.bal.shib, 'shib')}</b> | BabyDoge: <b>${fmtC(found.bal && found.bal.babydoge, 'babydoge')}</b></p>
+<p>📤 Total Withdrawn: <b>${esc(paidText(fs.by))}</b></p>
+<p>✅ Verified: ${found.isVerified ? 'Yes' : 'No'} | 🚫 Banned: ${found.isBanned ? 'Yes' : 'No'} | 👥 Referrals (verified): ${fs.refs} | Referred by: ${esc(found.referredBy || 'Direct')} | Ref credited: ${found.refCredited ? 'Yes' : 'No'} | Device allowed: ${found.deviceOk ? 'Yes' : 'No'}</p>
+<p>👆 Today's lines: ${ts.done} / ${ROUNDS_PER_DAY} | 🎬 Ads watched: ${Number(found.adsWatched) || 0} | 📅 Check-in day: ${Number(found.ckDay) || 0}/7 | 🏦 Last wallet: <code>${esc(found.wallet || 'not linked')}</code></p>
+<div class="row"><select id="coin"><option value="zex">$CAT</option><option value="usdt">USDT</option><option value="shib">SHIB</option><option value="babydoge">BabyDoge</option></select><input type="number" step="any" id="amt" placeholder="Amount">
+<button class="b g" data-act="bal" data-do="add" data-uid="${esc(found.id)}">+ Add</button>
+<button class="b r" data-act="bal" data-do="cut" data-uid="${esc(found.id)}">- Cut</button>
+<button class="b r" data-act="ban" data-do="ban" data-uid="${esc(found.id)}">Ban</button>
+<button class="b g" data-act="ban" data-do="unban" data-uid="${esc(found.id)}">Unban</button>
+<button class="b" data-act="dev" data-uid="${esc(found.id)}">Reset Device</button>
+<button class="b" data-act="wal" data-uid="${esc(found.id)}">Reset Wallet</button>
+<button class="b g" data-act="allowdev" data-uid="${esc(found.id)}">Allow Device</button>
+<button class="b g" data-act="cref" data-uid="${esc(found.id)}">Credit Referral</button></div>
+<div class="row"><input id="smsg" placeholder="Message to this user"><button class="b" data-act="msg" data-uid="${esc(found.id)}">Send</button></div></div>`;
+    } else if (q) {
+        userBox = '<p style="color:#ef4444">User not found!</p>';
     }
 
-    const searchIdJs = JSON.stringify(searchId).replace(/</g, '\\u003c');
+    const pxLine = pxFresh()
+        ? `Live price (${esc(PX.src)}): BabyDoge $${PX.babydoge} | SHIB $${PX.shib} | USDT $${PX.usdt} | ${Math.round((Date.now() - PX.at) / 1000)}s ago`
+        : '<span style="color:#ef4444">Live price NOT available (convert / withdraw band)</span>';
 
-    let html = `
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>TRON RICH Admin Panel</title>
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <style>
-                * { box-sizing: border-box; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
-                body { background: #0c0a09; color: #f3f4f6; margin: 0; padding: 20px; }
-                .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
-                .header h1 { color: #f0b94d; margin: 0; font-size: 24px; }
-                .logout-btn { background: #ef4444; color: #fff; padding: 6px 12px; border-radius: 6px; text-decoration: none; font-size: 12px; font-weight: bold; }
-                .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
-                .stat-card { background: #1c1917; border: 1px solid #292524; border-radius: 12px; padding: 15px; text-align: left; }
-                .stat-title { font-size: 11px; color: #a8a29e; text-transform: uppercase; letter-spacing: 0.5px; }
-                .stat-value { font-size: 20px; font-weight: bold; color: #f0b94d; margin-top: 6px; }
-                .nav-tabs { display: flex; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; background: #1c1917; padding: 10px; border-radius: 12px; border: 1px solid #292524; }
-                .nav-tab { background: #292524; color: #a8a29e; padding: 8px 16px; border-radius: 8px; text-decoration: none; font-size: 13px; font-weight: bold; cursor: pointer; transition: 0.2s; }
-                .nav-tab.active { background: #f0b94d; color: #000; }
-                .tab-content { display: none; }
-                .tab-content.active { display: block; }
-                .card { background: #1c1917; border: 1px solid #292524; border-radius: 12px; padding: 18px; margin-bottom: 20px; overflow-x: auto; }
-                .card h3 { color: #f0b94d; margin-top: 0; font-size: 16px; border-bottom: 1px solid #292524; padding-bottom: 8px; }
-                .search-box { display: flex; gap: 10px; margin-bottom: 15px; }
-                input, textarea { background: #0c0a09; border: 1px solid #44403c; color: #fff; padding: 10px; border-radius: 8px; width: 100%; font-size: 14px; }
-                .btn { background: #f0b94d; color: #000; border: none; font-weight: bold; padding: 10px 18px; border-radius: 8px; cursor: pointer; }
-                .btn-green { background: #22c55e; color: #fff; }
-                .btn-red { background: #ef4444; color: #fff; }
-                .btn-blue { background: #3b82f6; color: #fff; }
-                .btn-gray { background: #6b7280; color: #fff; }
-                table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-                th, td { padding: 10px; text-align: left; border-bottom: 1px solid #292524; font-size: 12px; }
-                th { color: #a8a29e; }
-                code { word-break: break-all; }
-                .user-details-box { background: #0c0a09; padding: 14px; border-radius: 8px; border: 1px solid #292524; margin-top: 10px; font-size: 13px; line-height: 1.8; }
-            </style>
-        </head>
-        <body>
-            <div class="header">
-                <h1>👑 TRON RICH Admin Panel</h1>
-                <div>
-                    <a href="/admin/logout" class="logout-btn">Logout</a>
-                </div>
-            </div>
+    res.send(`<!DOCTYPE html><html><head><title>$CAT COIN Admin</title><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>*{box-sizing:border-box;font-family:'Segoe UI',sans-serif}body{background:#05080f;color:#f3f4f6;margin:0;padding:16px}h1{color:#f7b928;font-size:22px;margin:0}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
+.lo{background:#ef4444;color:#fff;padding:6px 12px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:bold}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.st{background:#0c121d;border:1px solid #1d2a40;border-radius:12px;padding:14px}.st small{color:#7e8ba3;font-size:11px;text-transform:uppercase}.st div{font-size:18px;font-weight:bold;color:#f7b928;margin-top:6px;word-break:break-all}
+.card{background:#0c121d;border:1px solid #1d2a40;border-radius:12px;padding:16px;margin-bottom:16px;overflow-x:auto}.card h3{color:#f7b928;margin:0 0 10px;font-size:15px}
+input,textarea,select{background:#05080f;border:1px solid #2a3a55;color:#fff;padding:10px;border-radius:8px;width:100%;font-size:14px}.row{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}.row input,.row select{flex:1;min-width:110px}
+.b{background:#f7b928;color:#241700;border:none;font-weight:bold;padding:9px 14px;border-radius:8px;cursor:pointer}.b.g{background:#22c55e;color:#fff}.b.r{background:#ef4444;color:#fff}
+table{width:100%;border-collapse:collapse}th,td{padding:8px;text-align:left;border-bottom:1px solid #1d2a40;font-size:12px;word-break:break-all}th{color:#7e8ba3}.box{background:#05080f;padding:12px;border-radius:8px;border:1px solid #1d2a40;margin-top:10px;font-size:13px;line-height:1.8}</style></head><body>
+<div class="top"><h1>👑 $CAT COIN Admin</h1><a class="lo" href="/admin/logout">Logout</a></div>
+<p style="font-size:12px;margin-bottom:6px">${TOTP_ON ? '🔒 2FA: <b>ON</b>' : '⚠️ 2FA: <b style="color:#f59e0b">OFF</b> - <a href="/admin/2fa-setup" style="color:#f7b928">Enable now</a>'}</p>
+<p style="font-size:12px;color:#7e8ba3;margin-bottom:6px;word-break:break-all">Withdrawals: <b>Manual</b> (pehle payment bhejo, phir Approve dabao) | Group posts: <b>${esc(PAYMENT_GROUP.id)}</b> (${POST_ON_REQUEST ? 'request + paid' : 'sirf paid'})</p>
+<p style="font-size:12px;color:#7e8ba3;margin-bottom:6px;word-break:break-all">${pxLine}</p>
+<p style="font-size:12px;color:#7e8ba3;margin-bottom:12px;word-break:break-all">Webhook: <code>${esc(wh.url || 'NOT SET')}</code> | Pending: ${esc(wh.pending_update_count || 0)}${wh.last_error_message ? ' | <span style="color:#ef4444">Last error: ' + esc(wh.last_error_message) + '</span>' : ''} | Server: ${esc(PUBLIC_URL || 'PUBLIC_URL not set')} | Bot: @${esc(BOT_USERNAME)}</p>
+<div class="grid">
+<div class="st"><small>Total Users</small><div>${totalUsers}</div></div>
+<div class="st"><small>Verified Users</small><div>${verified}</div></div>
+<div class="st"><small>Pending Requests</small><div>${pending.length}</div></div>
+<div class="st"><small>🎬 Total Ads Watched</small><div>${totalAds.toLocaleString('en-US')}</div></div></div>
+<div class="card"><h3>💰 Users' Balances (by coin)</h3>
+<table><tr><th>Coin</th><th>Users' Balance</th><th>Paid Out</th><th>Paid #</th></tr>
+<tr><td>$CAT</td><td><b>${fmtC(s.zex, 'zex')}</b></td><td>-</td><td>-</td></tr>
+${WD_COINS.map(c => `<tr><td>${COINS[c].sym}</td><td><b>${fmtC(s[c], c)}</b></td><td><b>${paidBy[c] ? Number(paidBy[c].total).toLocaleString('en-US', { maximumFractionDigits: COINS[c].dp }) : 0}</b></td><td>${paidBy[c] ? paidBy[c].n : 0}</td></tr>`).join('')}
+</table></div>
+<div class="card"><h3>⏳ Pending Withdrawal Requests</h3>${pending.length ? `<table><tr><th>User ID</th><th>Coin</th><th>Amount</th><th>Verified Refs</th><th>Ads</th><th>Total Withdrawn (paid #)</th><th>Wallet (BEP-20)</th><th>Action</th></tr>${reqRows}</table>` : '<p style="color:#7e8ba3;font-size:12px">No pending requests.</p>'}</div>
+<div class="card"><h3>🔍 Search & Manage User</h3><form method="GET" class="row"><input name="search" placeholder="Telegram ID or @username" value="${esc(q)}"><button class="b">Search</button></form>${userBox}</div>
+<div class="card"><h3>🛠 Referral Repair</h3><p style="font-size:12px;color:#7e8ba3;margin-bottom:10px">Missed referrals (user verified but referrer got no bonus) ko ek click me theek karo.</p><button class="b g" style="width:100%" data-act="rep">Repair All Referrals</button></div>
+<div class="card"><h3>📢 Broadcast</h3><textarea id="bc" rows="3" placeholder="Message to all users..."></textarea><button class="b" style="margin-top:10px;width:100%" data-act="bc">Send Broadcast</button></div>
+<script>
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const d=await r.json();alert(d.message||'Done');return d}
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-act]');if(!b)return;const a=b.dataset.act;let d;
+if(a==='req')d=await post('/admin/action',{reqId:b.dataset.id,action:b.dataset.do});
+else if(a==='bal'){const amount=document.getElementById('amt').value;const coin=document.getElementById('coin').value;if(!amount)return alert('Enter amount');d=await post('/admin/balance',{userId:b.dataset.uid,amount,coin,action:b.dataset.do})}
+else if(a==='ban')d=await post('/admin/ban',{userId:b.dataset.uid,action:b.dataset.do});
+else if(a==='dev'){if(!confirm('Reset device lock for this user?'))return;d=await post('/admin/resetdevice',{userId:b.dataset.uid})}
+else if(a==='wal'){if(!confirm('Unlink wallet for this user?'))return;d=await post('/admin/resetwallet',{userId:b.dataset.uid})}
+else if(a==='rep'){if(!confirm('Repair all missed referrals?'))return;d=await post('/admin/repairrefs',{})}
+else if(a==='cref'){d=await post('/admin/creditref',{userId:b.dataset.uid})}
+else if(a==='allowdev'){if(!confirm('Allow this user (skip fingerprint/IP matching)?'))return;d=await post('/admin/allowdevice',{userId:b.dataset.uid})}
+else if(a==='msg'){const message=document.getElementById('smsg').value;if(!message)return;d=await post('/admin/msg',{userId:b.dataset.uid,message})}
+else if(a==='bc'){const message=document.getElementById('bc').value;if(!message)return;if(!confirm('Send to all users?'))return;d=await post('/admin/broadcast',{message})}
+if(a!=='msg'&&a!=='bc')location.reload()});
+</script></body></html>`);
+}));
 
-            <div style="background: #1c1917; border: 1px solid #292524; border-radius: 10px; padding: 10px 15px; margin-bottom: 15px; font-size: 13px; color: #f0b94d; display: flex; justify-content: space-between; align-items: center;">
-                <span>📈 <b>Live TRX Price:</b> $${liveTrxPrice.toFixed(4)} USDT</span>
-                <span style="font-size: 11px; color: #a8a29e;">Auto-updated</span>
-            </div>
-
-            <div class="stats-grid">
-                <div class="stat-card"><div class="stat-title">Total Users</div><div class="stat-value">${totalUsers}</div></div>
-                <div class="stat-card"><div class="stat-title">Total User Deposit</div><div class="stat-value">${totalGlobalDepositUsdt.toFixed(2)} USDT<br><span style="font-size:13px; color:#22c55e;">(${totalGlobalDepositTrx.toFixed(2)} TRX)</span></div></div>
-                <div class="stat-card"><div class="stat-title">Total Active Plan Users ($1+)</div><div class="stat-value">${activeDepositUsersCount} Users</div></div>
-                <div class="stat-card"><div class="stat-title">Paid Out</div><div class="stat-value">${totalPaidOut.toFixed(2)} TRX<br><span style="font-size:13px; color:#38bdf8;">($${(totalPaidOut * liveTrxPrice).toFixed(2)} USDT)</span></div></div>
-                <div class="stat-card"><div class="stat-title">Pending Requests</div><div class="stat-value">${requests.length}</div></div>
-            </div>
-
-            <div class="nav-tabs">
-                <div class="nav-tab active" onclick="switchTab('tab-users', this)">👥 Users & Plans</div>
-                <div class="nav-tab" onclick="switchTab('tab-search', this)">🔍 Search & Manage</div>
-                <div class="nav-tab" onclick="switchTab('tab-requests', this)">⏳ Pending Requests (${requests.length})</div>
-                <div class="nav-tab" onclick="switchTab('tab-broadcast', this)">📢 Broadcast</div>
-            </div>
-
-            <div id="tab-users" class="tab-content active">
-                <div class="card">
-                    <h3>👥 Users With Active Plans ($1+ Deposits Only)</h3>
-                    ${activeDepositUsersList.length === 0 ? `<p style="font-size:12px; color:#a8a29e;">No active plan users found.</p>` : `
-                        <table>
-                            <tr><th>User ID</th><th>Username</th><th>Total Deposit</th><th>GHS Power</th><th>Plan Expiry</th></tr>
-                            ${activeDepositUsersList.map(depUser => {
-                                let depTotalUsdt = 0;
-                                if (depUser.deposits) {
-                                    depUser.deposits.forEach(d => {
-                                        if (d.status === 'PAID') depTotalUsdt += parseFloat(d.usdtAmount || 1);
-                                    });
-                                }
-                                let depTotalTrx = depTotalUsdt / liveTrxPrice;
-                                let displayUname = depUser.username ? (depUser.username.startsWith('@') ? depUser.username : '@' + depUser.username) : '@User';
-                                let planDaysStr = getPlanDaysFormat(depUser);
-                                return `
-                                    <tr>
-                                        <td><code>${esc(depUser.id)}</code></td>
-                                        <td>${esc(displayUname)}</td>
-                                        <td><b style="color:#22c55e;">${depTotalUsdt.toFixed(2)} USDT</b><br><span style="font-size:10px; color:#f0b94d;">(${depTotalTrx.toFixed(2)} TRX)</span></td>
-                                        <td><b>${depUser.ghs} GHS</b></td>
-                                        <td><b style="color:#f0b94d;">${planDaysStr}</b></td>
-                                    </tr>
-                                `;
-                            }).join('')}
-                        </table>
-                    `}
-                </div>
-            </div>
-
-            <div id="tab-search" class="tab-content">
-                <div class="card">
-                    <h3>🔍 Search User Details & Manage Plan</h3>
-                    <form method="GET" action="/admin/dashboard" class="search-box">
-                        <input type="text" name="search" placeholder="Enter Telegram User ID or Username" value="${esc(searchId)}">
-                        <button type="submit" class="btn">Search</button>
-                    </form>
-                    ${searchedUser ? `
-                        <div class="user-details-box">
-                            <p>👤 <b>User Name:</b> ${esc(searchedUser.username.startsWith('@') ? searchedUser.username : '@' + searchedUser.username)} | <b>ID:</b> <code>${esc(searchedUser.id)}</code></p>
-                            <p>💰 <b>Current Balance:</b> <span style="color:#f0b94d; font-weight:bold;">${searchedUser.balance.toFixed(4)} TRX</span> <span style="color:#22c55e;">($${(searchedUser.balance * liveTrxPrice).toFixed(2)} USDT)</span> | ⚡ <b>GHS Power:</b> ${searchedUser.ghs} GHS</p>
-                            <p>🚫 <b>Account Status:</b> ${searchedUser.isBanned ? '<span style="color:#ef4444; font-weight:bold;">BANNED</span>' : '<span style="color:#22c55e; font-weight:bold;">ACTIVE</span>'}</p>
-                            <p>⚡ <b>Mining Plan Status:</b> ${searchedUser.planActive !== false && searchedUser.ghs > 0 ? '<span style="color:#22c55e; font-weight:bold;">ACTIVE (' + getPlanDaysFormat(searchedUser) + ')</span>' : '<span style="color:#ef4444; font-weight:bold;">DEACTIVATED / EXPIRED</span>'}</p>
-                            <p>📥 <b>Total Approved Deposit:</b> <span style="color:#22c55e; font-weight:bold;">${userTotalDepositUsdt.toFixed(2)} USDT</span> <span style="color:#f0b94d;">(${(userTotalDepositUsdt / liveTrxPrice).toFixed(2)} TRX)</span></p>
-                            <p>📤 <b>Total Approved Withdraw:</b> <span style="color:#ef4444; font-weight:bold;">${userTotalWithdrawTrx.toFixed(4)} TRX</span> <span style="color:#f0b94d;">($${(userTotalWithdrawTrx * liveTrxPrice).toFixed(2)} USDT)</span> (<span style="color:#f0b94d;">${userPaidWithdrawCount} Times Paid</span>)</p>
-                            <p>👥 <b>Referrals Count:</b> L1: ${searchedUser.referrals?.level1?.length || 0} | L2: ${searchedUser.referrals?.level2?.length || 0} | L3: ${searchedUser.referrals?.level3?.length || 0}</p>
-                            <p>🎁 <b>Total Referral Commission:</b> <span style="color:#f0b94d; font-weight:bold;">${totalRefEarn.toFixed(4)} TRX</span> <span style="color:#22c55e;">($${(totalRefEarn * liveTrxPrice).toFixed(2)} USDT)</span></p>
-                            <p>🔗 <b>Referred By ID:</b> ${esc(searchedUser.referredBy || 'Direct Join')}</p>
-                            <hr style="border-color:#292524; margin:12px 0;">
-                            <b>⚙️ Manage User Balance, Plan & Status:</b>
-                            <div style="display:flex; gap:10px; margin-top:8px; flex-wrap:wrap;">
-                                <input type="number" id="mod-amt" placeholder="Enter amount" style="flex:1; min-width:140px;">
-                                <button class="btn btn-green" onclick="modifyBal('${esc(searchedUser.id)}', 'add')">+ Add</button>
-                                <button class="btn btn-red" onclick="modifyBal('${esc(searchedUser.id)}', 'cut')">- Cut</button>
-                                <button class="btn btn-blue" onclick="togglePlan('${esc(searchedUser.id)}', 'activate')">⚡ Activate Plan (10 Days)</button>
-                                <button class="btn btn-red" onclick="togglePlan('${esc(searchedUser.id)}', 'deactivate')">❌ Deactivate Plan</button>
-                                <button class="btn btn-red" onclick="toggleBan('${esc(searchedUser.id)}', 'ban')">🚫 Ban User</button>
-                                <button class="btn btn-green" onclick="toggleBan('${esc(searchedUser.id)}', 'unban')">✅ Unban User</button>
-                            </div>
-                            <hr style="border-color:#292524; margin:12px 0;">
-                            <b>✉️ Send Personal Message to this User:</b>
-                            <div style="display:flex; gap:10px; margin-top:8px;">
-                                <input type="text" id="single-msg" placeholder="Type message for this user..." style="flex:1;">
-                                <button class="btn" onclick="sendSingleMsg('${esc(searchedUser.id)}')">Send Msg</button>
-                            </div>
-                        </div>
-                    ` : searchId ? `<p style="color:#ef4444; font-size:12px;">User not found!</p>` : ''}
-                </div>
-            </div>
-
-            <div id="tab-requests" class="tab-content">
-                <div class="card">
-                    <h3>⏳ Pending Requests</h3>
-                    ${requests.length === 0 ? `<p style="font-size:12px; color:#a8a29e;">No pending requests right now.</p>` : `
-                        <table>
-                            <tr><th>Type</th><th>User</th><th>Coin</th><th>Amount (exact)</th><th>Details</th><th>Action</th></tr>
-                            ${requests.map(r => `
-                                <tr>
-                                    <td style="color:${r.type==='deposit'?'#22c55e':'#ef4444'}; font-weight:bold;">${esc(r.type.toUpperCase())}</td>
-                                    <td><code>${esc(r.userId)}</code>${r.username ? '<br>' + esc(r.username) : ''}</td>
-                                    <td>${esc(r.coin || r.coinSymbol || 'TRX')}</td>
-                                    <td><b>${esc(reqAmountLabel(r))}</b>${r.type === 'deposit' ? '<br><span style="color:#a8a29e;">(' + esc(r.usdtAmount) + ' USDT)</span>' : '<br><span style="color:#a8a29e;">($' + Number(r.usdValue || 0).toFixed(2) + ')</span>'}</td>
-                                    <td style="max-width:260px;">${r.type === 'deposit' ? 'Tx: <code>' + esc(r.txHash) + '</code>' : 'Addr: <code>' + esc(r.address) + '</code>'}</td>
-                                    <td style="white-space:nowrap;">
-                                        <button class="btn btn-green" style="padding:4px 8px; font-size:11px;" onclick="handleReq('${esc(r.reqId)}', 'approve')">Approve</button>
-                                        <button class="btn btn-red" style="padding:4px 8px; font-size:11px;" onclick="handleReq('${esc(r.reqId)}', 'reject')">Reject</button>
-                                        <button class="btn btn-gray" style="padding:4px 8px; font-size:11px;" onclick="handleReq('${esc(r.reqId)}', 'close')">Close</button>
-                                    </td>
-                                </tr>
-                            `).join('')}
-                        </table>
-                    `}
-                </div>
-            </div>
-
-            <div id="tab-broadcast" class="tab-content">
-                <div class="card">
-                    <h3>📢 Broadcast Message with Photo to All Users</h3>
-                    <input type="text" id="bc-photo" placeholder="Enter Direct Image URL (Optional)" style="margin-bottom:10px;">
-                    <textarea id="bc-msg" placeholder="Write message to send to all bot users..."></textarea>
-                    <button class="btn" style="margin-top:10px; width:100%;" onclick="sendBroadcast()">Send Broadcast Message</button>
-                </div>
-            </div>
-
-            <script>
-                function switchTab(tabId, el) {
-                    document.querySelectorAll('.tab-content').forEach(tc => tc.classList.remove('active'));
-                    document.querySelectorAll('.nav-tab').forEach(nt => nt.classList.remove('active'));
-                    document.getElementById(tabId).classList.add('active');
-                    el.classList.add('active');
-                }
-
-                if (${searchIdJs} !== '') {
-                    switchTab('tab-search', document.querySelectorAll('.nav-tab')[1]);
-                }
-
-                async function postJson(url, body) {
-                    let res = await fetch(url, {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify(body)
-                    });
-                    return await res.json();
-                }
-                async function handleReq(reqId, action) {
-                    let data = await postJson('/admin/action', { reqId, action });
-                    alert(data.message);
-                    location.reload();
-                }
-                async function modifyBal(userId, action) {
-                    let amount = document.getElementById('mod-amt').value;
-                    if(!amount) return alert("Enter amount!");
-                    let data = await postJson('/admin/manage-balance', { userId, amount, action });
-                    alert(data.message);
-                    location.reload();
-                }
-                async function togglePlan(userId, action) {
-                    let data = await postJson('/admin/manage-plan', { userId, action });
-                    alert(data.message);
-                    location.reload();
-                }
-                async function toggleBan(userId, action) {
-                    let data = await postJson('/admin/ban-user', { userId, action });
-                    alert(data.message);
-                    location.reload();
-                }
-                async function sendSingleMsg(userId) {
-                    let message = document.getElementById('single-msg').value;
-                    if(!message) return alert("Enter message!");
-                    let data = await postJson('/admin/send-single', { userId, message });
-                    alert(data.message);
-                    document.getElementById('single-msg').value = '';
-                }
-                async function sendBroadcast() {
-                    let message = document.getElementById('bc-msg').value;
-                    let photoUrl = document.getElementById('bc-photo').value;
-                    if(!message && !photoUrl) return alert("Please enter message or photo URL!");
-                    let data = await postJson('/admin/broadcast', { message, photoUrl });
-                    alert(data.message);
-                }
-            </script>
-        </body>
-        </html>
-    `;
-    res.send(html);
-});
-
-app.post('/admin/manage-plan', checkAdminAuth, async (req, res) => {
-    const { userId, action } = req.body;
-    let u = await User.findOne({ id: userId });
-    if (!u) return res.status(404).json({ success: false, message: "User not found!" });
-
-    const now = Date.now();
-    settleAccrual(u, now, await getTrxPrice());
-
-    if (action === 'activate') {
-        u.planActive = true;
-        if (u.ghs <= 0) u.ghs = 1;
-        u.planStartDate = now;
-        u.planExpiryDate = now + PLAN_DURATION_MS;
-        await u.save();
-        sendTelegramMessage(userId, `⚡ <b>Plan Activated:</b> Admin has activated your mining plan for 10 Days!`);
-        res.json({ success: true, message: `Plan activated successfully for user ${userId}!` });
-    } else {
-        u.planActive = false;
-        u.ghs = 0;
-        u.planStartDate = 0;
-        u.planExpiryDate = 0;
-        await u.save();
-        sendTelegramMessage(userId, `❌ <b>Plan Expired:</b> Your mining plan has expired. Please renew your plan to keep earning 🚀`);
-        res.json({ success: true, message: `Plan deactivated successfully for user ${userId}!` });
-    }
-});
-
-app.post('/admin/action', checkAdminAuth, async (req, res) => {
+app.post('/admin/action', checkAdmin, wrap(async (req, res) => {
     const { reqId, action } = req.body;
-    if (!['approve', 'reject', 'close'].includes(action)) {
-        return res.status(400).json({ success: false, message: "Invalid action" });
-    }
-    const result = await processRequest(String(reqId), action);
-    res.status(result.ok ? 200 : 404).json({ success: result.ok, message: result.message });
-});
+    if (!['approve', 'reject'].includes(action)) return res.json({ ok: false, message: 'Invalid action' });
+    const r = await resolveWithdraw(reqId, action === 'approve');
+    if (!r.ok) return res.json({ ok: false, message: r.message });
+    res.json({ ok: true, message: `Request ${action}d!` });
+}));
 
-app.post('/admin/manage-balance', checkAdminAuth, async (req, res) => {
-    const { userId, amount, action } = req.body;
-    let u = await User.findOne({ id: userId });
-    if (!u) return res.status(404).json({ success: false, message: "User not found!" });
-
-    let amt = parseFloat(amount);
-    if (!(amt > 0)) return res.status(400).json({ success: false, message: "Invalid amount!" });
-
-    if (action === 'add') {
-        u.balance += amt;
-        sendTelegramMessage(userId, `🎁 Admin added +${amt} TRX to your balance!`);
-    } else {
-        u.balance = Math.max(0, u.balance - amt);
-        sendTelegramMessage(userId, `⚠️ Admin deducted -${amt} TRX from your balance.`);
-    }
-    await u.save();
-    res.json({ success: true, message: `Successfully ${action}ed ${amt} TRX for user ${userId}!` });
-});
-
-app.post('/admin/ban-user', checkAdminAuth, async (req, res) => {
+app.post('/admin/balance', checkAdmin, wrap(async (req, res) => {
     const { userId, action } = req.body;
-    let u = await User.findOne({ id: userId });
-    if (!u) return res.status(404).json({ success: false, message: "User not found!" });
+    const coin = String(req.body.coin || 'zex');
+    if (!COINS[coin]) return res.json({ ok: false, message: 'Invalid coin' });
+    const amt = toMicro(req.body.amount);
+    if (!Number.isFinite(amt) || amt <= 0 || amt > 1e9 * U) return res.json({ ok: false, message: 'Invalid amount' });
 
-    if (action === 'ban') {
-        u.isBanned = true;
-        await u.save();
-        sendTelegramMessage(userId, `🚫 <b>Account Banned:</b> You have been banned by the admin.`);
-        res.json({ success: true, message: `User ${userId} has been banned successfully!` });
+    const f = balField(coin);
+    let u;
+    if (action === 'add') {
+        u = await User.findOneAndUpdate({ id: String(userId) }, { $inc: { [f]: amt } }, { new: true });
     } else {
-        u.isBanned = false;
-        await u.save();
-        sendTelegramMessage(userId, `✅ <b>Account Unbanned:</b> Your account has been unbanned by the admin.`);
-        res.json({ success: true, message: `User ${userId} has been unbanned successfully!` });
+        u = await User.findOneAndUpdate({ id: String(userId), [f]: { $gte: amt } }, { $inc: { [f]: -amt } }, { new: true });
     }
-});
+    if (!u) return res.json({ ok: false, message: 'User not found or balance too low' });
+    logTx(u.id, 'admin', coin, amt, { dir: action === 'add' ? 'in' : 'out' });
 
-app.post('/admin/send-single', checkAdminAuth, async (req, res) => {
-    const { userId, message } = req.body;
-    let u = await User.findOne({ id: userId });
-    if (!u) return res.status(404).json({ success: false, message: "User not found!" });
+    sendMsg(u.id, action === 'add'
+        ? `🎁 Admin added +${fmtC(amt, coin)} ${COINS[coin].sym} to your balance!`
+        : `⚠️ Admin deducted ${fmtC(amt, coin)} ${COINS[coin].sym} from your balance.`);
+    res.json({ ok: true, message: `Done. New ${COINS[coin].sym} balance: ${fmtC(getBal(u, coin), coin)}` });
+}));
 
-    await sendTelegramMessage(userId, `📩 <b>Message from Admin:</b>\n\n${esc(message)}`);
-    res.json({ success: true, message: `Message sent to user ${userId} successfully!` });
-});
+app.post('/admin/ban', checkAdmin, wrap(async (req, res) => {
+    const ban = req.body.action === 'ban';
+    const u = await User.findOneAndUpdate({ id: String(req.body.userId) }, { isBanned: ban }, { new: true });
+    if (!u) return res.json({ ok: false, message: 'User not found' });
+    sendMsg(u.id, ban ? '🚫 <b>Account Banned</b> by admin.' : '✅ <b>Account Unbanned</b> by admin.');
+    res.json({ ok: true, message: ban ? 'User banned' : 'User unbanned' });
+}));
 
-app.post('/admin/broadcast', checkAdminAuth, async (req, res) => {
-    const { message, photoUrl } = req.body;
-    const users = await User.find({});
-    let count = 0;
-    for (let u of users) {
-        if (photoUrl && photoUrl.trim() !== '') {
-            await sendTelegramPhoto(u.id, photoUrl.trim(), esc(message || ''));
-        } else if (message && message.trim() !== '') {
-            await sendTelegramMessage(u.id, esc(message));
-        }
-        count++;
+app.post('/admin/resetdevice', checkAdmin, wrap(async (req, res) => {
+    const r = await Device.deleteMany({ userId: String(req.body.userId) });
+    res.json({ ok: true, message: `Device lock reset (${r.deletedCount} device removed).` });
+}));
+
+app.post('/admin/resetwallet', checkAdmin, wrap(async (req, res) => {
+    const u = await User.findOneAndUpdate({ id: String(req.body.userId) }, { $set: { wallet: null } }, { new: true });
+    if (!u) return res.json({ ok: false, message: 'User not found' });
+    res.json({ ok: true, message: 'Wallet info cleared.' });
+}));
+
+app.post('/admin/allowdevice', checkAdmin, wrap(async (req, res) => {
+    const u = await User.findOneAndUpdate({ id: String(req.body.userId) }, { $set: { deviceOk: true } }, { new: true });
+    if (!u) return res.json({ ok: false, message: 'User not found' });
+    res.json({ ok: true, message: 'Device allowed. User can open the app again.' });
+}));
+
+app.post('/admin/creditref', checkAdmin, wrap(async (req, res) => {
+    const u = await User.findOne({ id: String(req.body.userId) });
+    if (!u) return res.json({ ok: false, message: 'User not found' });
+    if (!u.referredBy) return res.json({ ok: false, message: 'This user has no referrer (Referred by = Direct). The /start link did not reach the bot.' });
+    if (!u.isVerified) return res.json({ ok: false, message: 'User is not verified yet.' });
+    const done = await creditReferral(u.id);
+    res.json({ ok: done, message: done ? 'Referral credited and referrer notified.' : 'Nothing to credit: already in referrer list, or referrer not found in DB.' });
+}));
+
+app.post('/admin/repairrefs', checkAdmin, wrap(async (req, res) => {
+    const users = await User.find({ isVerified: true, referredBy: { $ne: null } }, { id: 1 });
+    let n = 0, failed = 0;
+    for (const x of users) {
+        try { if (await creditReferral(x.id)) n++; }
+        catch (e) { failed++; console.log('Repair error for', x.id, e.message); }
     }
-    res.json({ success: true, message: `Broadcast sent to ${count} users successfully!` });
-});
+    res.json({ ok: true, message: `Repaired ${n} missed referral(s) out of ${users.length} referred users.` + (failed ? ` Failed: ${failed}` : '') });
+}));
 
-// ================== MINI APP API ==================
-const teamCache = new Map();
-// registered / active (made a paid deposit) per level + team deposits + team withdrawals, for the Team tab and the invite task
-async function getTeamStats(user) {
-    const hit = teamCache.get(user.id);
-    if (hit && Date.now() - hit.time < 15000) return hit.data;
+app.post('/admin/msg', checkAdmin, wrap(async (req, res) => {
+    const u = await User.findOne({ id: String(req.body.userId) });
+    if (!u) return res.json({ ok: false, message: 'User not found' });
+    await sendMsg(u.id, `📩 Message from Admin:\n\n${String(req.body.message).slice(0, 3000)}`, undefined, false);
+    res.json({ ok: true, message: 'Message sent!' });
+}));
 
-    const idsByLevel = ['level1', 'level2', 'level3'].map(function (l) {
-        return ((user.referrals && user.referrals[l]) || []).map(function (r) { return String(typeof r === 'string' ? r : r.id); });
-    });
-    const allIds = [].concat.apply([], idsByLevel).slice(0, 3000);
-    const info = {};
-    if (allIds.length) {
-        const docs = await User.find({ id: { $in: allIds } }, 'id deposits withdrawals');
-        docs.forEach(function (d) {
-            let dep = 0, hasDep = false, hasWd = false, wdTrx = 0;
-            (d.deposits || []).forEach(function (x) { if (x.status === 'PAID') { hasDep = true; dep += Number(x.usdtAmount) || 0; } });
-            (d.withdrawals || []).forEach(function (x) {
-                if (x.status === 'PAID') { hasWd = true; wdTrx += parseFloat(x.amount) || 0; }
-            });
-            info[d.id] = { dep: dep, hasDep: hasDep, hasWd: hasWd, wdTrx: wdTrx };
-        });
+app.post('/admin/broadcast', checkAdmin, wrap(async (req, res) => {
+    const message = String(req.body.message || '').slice(0, 3500);
+    if (!message.trim()) return res.json({ ok: false, message: 'Empty message' });
+    const ids = (await User.find({ isBanned: false }, { id: 1 })).map(u => u.id);
+    res.json({ ok: true, message: `Broadcast started for ${ids.length} users.` });
+    for (const id of ids) {
+        await sendMsg(id, message, undefined, false);
+        await sleep(60);
     }
-    const out = {
-        registered: [0, 0, 0], active: [0, 0, 0],
-        depositsUsd: 0, firstDeposits: 0, firstWithdrawals: 0,
-        withdrawalsTrx: 0, withdrawalsTrxByLevel: [0, 0, 0]
-    };
-    idsByLevel.forEach(function (ids, i) {
-        ids.forEach(function (id) {
-            out.registered[i]++;
-            const x = info[id];
-            if (!x) return;
-            out.depositsUsd += x.dep;
-            out.withdrawalsTrx += x.wdTrx;
-            out.withdrawalsTrxByLevel[i] += x.wdTrx;
-            if (x.hasDep) { out.active[i]++; out.firstDeposits++; }
-            if (x.hasWd) out.firstWithdrawals++;
-        });
-    });
-    teamCache.set(user.id, { time: Date.now(), data: out });
-    return out;
-}
+}));
 
-// ================== HISTORY HELPERS (deposit + withdraw, same clean format) ==================
-// time from ids like "dep_1731398400000_ab12" / "wd_1731398400000_ab12" (used for sorting old records)
-function idTime(id) {
-    const m = String(id || '').match(/^(?:dep|wd)_(\d{10,})_/);
-    return m ? Number(m[1]) : 0;
-}
+app.use('/api', (req, res) => res.status(404).json({ ok: false, error: 'Not found' }));
 
-function normDeposit(d) {
-    const sym = d.coinSymbol || parseCoinSymbol(d.coin || 'TRX');
-    const coinAmt = Number(d.coinAmount) > 0
-        ? Number(d.coinAmount)
-        : (parseFloat(String(d.amount || '').replace(/,/g, '')) || 0);
-    const usdt = Number(d.usdtAmount) || 0;
-    const tx = String(d.txHash || '');
-    return Object.assign({}, d, {
-        type: 'deposit',
-        coinSymbol: sym,
-        coinAmount: coinAmt,
-        usdtAmount: usdt,
-        txHash: tx,
-        txShort: tx.length > 10 ? tx.slice(0, 6) + '...' : tx,
-        status: String(d.status || 'PENDING').toUpperCase(),
-        displayText: coinAmt > 0 ? `${fmtCoin(coinAmt, sym)} ${sym}` : `${usdt} USDT`,
-        usdText: `${usdt.toFixed(2)} USDT`,
-        ts: Number(d.ts) || idTime(d.id) || 0
-    });
-}
-
-function normWithdraw(w) {
-    const sym = w.coinSymbol || 'TRX';
-    const trx = parseFloat(w.amount) || 0;
-    const addr = String(w.address || '');
-    return Object.assign({}, w, {
-        type: 'withdraw',
-        coinSymbol: sym,
-        address: addr,
-        addressShort: addr.length > 10 ? addr.slice(0, 6) + '...' : addr,
-        status: String(w.status || 'PENDING').toUpperCase().replace('PEND1NG', 'PENDING'),
-        displayText: Number(w.coinAmount) > 0
-            ? `${fmtCoin(w.coinAmount, sym)} ${sym}`
-            : `${trx.toFixed(2)} TRX`,
-        usdText: `$${Number(w.usdValue || 0).toFixed(2)}`,
-        ts: Number(w.ts) || idTime(w.id) || 0
-    });
-}
-
-// user's saved history + any request still waiting in PendingRequest (so nothing is ever missing)
-async function buildHistory(data, userId) {
-    const deposits = (data.deposits || []).map(normDeposit);
-    const withdrawals = (data.withdrawals || []).map(normWithdraw);
-    try {
-        const pend = await PendingRequest.find({ userId: String(userId) });
-        pend.forEach(p => {
-            if (p.type === 'deposit' && !deposits.some(x => String(x.id) === p.reqId)) {
-                deposits.push(normDeposit({
-                    id: p.reqId, amount: p.amount, coinAmount: p.coinAmount, coinSymbol: p.coinSymbol,
-                    usdtAmount: p.usdtAmount, coin: p.coin, txHash: p.txHash, status: 'PENDING',
-                    date: new Date().toLocaleDateString('en-US')
-                }));
-            }
-            if (p.type === 'withdraw' && !withdrawals.some(x => String(x.id) === p.reqId)) {
-                withdrawals.push(normWithdraw({
-                    id: p.reqId, amount: p.trxAmount, coinAmount: p.coinAmount, coinSymbol: p.coinSymbol,
-                    usdValue: p.usdValue, address: p.address, status: 'PENDING',
-                    date: new Date().toLocaleDateString('en-US')
-                }));
-            }
-        });
-    } catch (e) { console.log('history merge error:', e.message); }
-    deposits.sort((a, b) => b.ts - a.ts);
-    withdrawals.sort((a, b) => b.ts - a.ts);
-    return { deposits, withdrawals };
-}
-
-app.get('/api/user/:userId', requireTg, async (req, res) => {
-    const userId = req.tgId;
-    let user = await User.findOne({ id: userId });
-
-    if (user && user.isBanned) {
-        return res.status(403).json({ success: false, isBanned: true, message: "Your account is banned by admin." });
-    }
-
-    const now = Date.now();
-
-    if (!user) {
-        user = new User({ id: userId, username: req.tgName });
-        await user.save();
-    } else if (user.planActive && user.planExpiryDate && user.planExpiryDate > 0 && now >= user.planExpiryDate) {
-        expireUserPlan(user, now, await getTrxPrice());
-        await user.save();
-    }
-
-    const refParam = req.query.ref ? String(req.query.ref).replace(/\D/g, '') : '';
-    if (refParam && canAttachReferrer(user) && await referrerIsValid(userId, refParam)) {
-        user.referredBy = refParam;
-        await user.save();
-        await registerReferral(user);
-    }
-
-    const price = await getTrxPrice();
-    // lock what was mined so far into TRX at the current price, so the number the user sees is exactly what he can claim
-    user = await settleAtomic(user, now, price);
-    const data = user.toObject();
-
-    ['level1', 'level2', 'level3'].forEach(lvl => {
-        if (data.referrals && Array.isArray(data.referrals[lvl])) {
-            data.referrals[lvl] = data.referrals[lvl].map(r => {
-                if (typeof r === 'string') {
-                    return { id: r, joinedDate: 'Active', bonusEarned: 0 };
-                }
-                return {
-                    id: r.id || r,
-                    joinedDate: r.joinedDate || 'Active',
-                    bonusEarned: Number(r.bonusEarned || 0)
-                };
-            });
-        }
-    });
-
-    // deposit + withdraw history in the same clean format (includes anything still pending)
-    const hist = await buildHistory(data, userId);
-    data.deposits = hist.deposits;
-    data.withdrawals = hist.withdrawals;
-
-    // team stats + total PAID withdrawals of Level 1+2+3 members (TRX and USD)
-    const teamBase = await getTeamStats(user);
-    data.team = Object.assign({}, teamBase, {
-        totalWithdrawals: teamBase.withdrawalsTrx,                 // TRX
-        withdrawalsUsd: teamBase.withdrawalsTrx * price           // live TRX price se USD
-    });
-
-    // ===== LIVE TRX MINING (value in USD in background, shown in TRX) =====
-    // pendingTrx   = TRX mined and ready to claim right now (the app counter starts from this number)
-    // trxPerSecond = live mining speed in TRX per second (USD speed / live TRX price)
-    // The app should call this endpoint every ~30-60 sec so the speed follows the live TRX price.
-    data.pendingTrx = Number(user.accruedTrx || 0);
-    data.dailyUsd = dailyUsdRate(user, now);
-    data.dailyTrx = data.dailyUsd / price;
-    data.trxPerSecond = data.dailyTrx / 86400;
-    data.paidPlan = isPaidPlanActive(user, now);
-    data.trxPrice = price;
-    data.serverTime = now;
-    res.json(data);
-});
-
-// Deposit + withdraw history only (light call for the Wallet / Mining history lists)
-app.get('/api/history/:userId', requireTg, async (req, res) => {
-    const u = await User.findOne({ id: req.tgId });
-    if (!u) return res.json({ success: true, deposits: [], withdrawals: [] });
-    const hist = await buildHistory(u.toObject(), req.tgId);
-    res.json({ success: true, deposits: hist.deposits, withdrawals: hist.withdrawals });
-});
-
-// ===== LIVE QUOTE: same source the server uses for requests (public, no login needed) =====
-// Deposit:  GET /api/quote?coin=LTC (Litecoin)&usdt=1      -> exact LTC to pay
-// Withdraw: GET /api/quote?coin=LTC (Litecoin)&trx=10      -> exact LTC you will receive
-app.get('/api/quote', async (req, res) => {
-    const sym = parseCoinSymbol(req.query.coin || 'TRX');
-    const price = await getCoinPriceUsd(sym);
-    if (!(price > 0)) return res.status(503).json({ success: false, message: `Live price for ${sym} unavailable` });
-
-    const trxPrice = await getTrxPrice();
-    const out = { success: true, symbol: sym, priceUsd: price, trxPriceUsd: trxPrice };
-
-    const usdt = parseFloat(req.query.usdt);
-    if (usdt > 0) out.coinAmount = roundCoin(usdt / price, sym);
-
-    const trx = parseFloat(req.query.trx);
-    if (trx > 0) {
-        out.usdValue = trx * trxPrice;
-        out.coinAmount = sym === 'TRX' ? trx : roundCoin(out.usdValue / price, sym);
-    }
-    res.json(out);
-});
-
-// Diagnostics: open /api/price-check?coin=SOL to see which price sources answer from this server
-app.get('/api/price-check', async (req, res) => {
-    const sym = parseCoinSymbol(req.query.coin || 'TRX');
-    const r = await fetchAllPrices(sym);
-    res.json({ symbol: sym, price: r.price, sources: r.ok, failed: r.failed });
-});
-
-// Channel task: checks if the user really joined the channel (needs the bot to be an admin of that channel)
-const TASK_CHANNEL = process.env.TASK_CHANNEL || '@unitedPay115';
-app.get('/api/task/channel-status/:userId', requireTg, async (req, res) => {
-    try {
-        const d = await tgCall('getChatMember', { chat_id: TASK_CHANNEL, user_id: Number(req.tgId) });
-        if (d && d.ok && d.result) {
-            const st = d.result.status;
-            const joined = ['creator', 'administrator', 'member'].includes(st) || (st === 'restricted' && d.result.is_member === true);
-            return res.json({ success: true, verified: true, joined });
-        }
-        // bot cannot check (not an admin of the channel, wrong channel name, ...) -> app will trust the user
-        console.log('channel-status not verifiable:', d && d.description);
-        return res.json({ success: true, verified: false, joined: false });
-    } catch (e) {
-        return res.json({ success: true, verified: false, joined: false });
-    }
-});
-
-app.post('/api/update-ghs', requireTg, async (req, res) => {
-    let u = await User.findOne({ id: req.tgId });
-    if (u && u.isBanned) return res.status(403).json({ success: false, isBanned: true, message: "Your account is banned." });
-    res.json({ success: true, ghs: u ? u.ghs : 0 });
-});
-
-// ================== CLAIM (mined TRX is added to the TRX balance) ==================
-app.post('/api/claim', requireTg, async (req, res) => {
-    const userId = req.tgId;
-    const u = await User.findOne({ id: userId });
-    if (!u || u.isBanned) return res.status(400).json({ success: false, message: "User not found or banned" });
-
-    const now = Date.now();
-    const price = await getTrxPrice();
-    const trxAmount = pendingTrxAt(u, now, price);   // locked TRX + whatever was mined since the last refresh
-    if (!(trxAmount > 0)) return res.status(400).json({ success: false, message: "Nothing to collect yet" });
-
-    const updated = await User.findOneAndUpdate(
-        { id: userId, lastClaimTime: u.lastClaimTime },
-        { $inc: { balance: trxAmount }, $set: { accruedTrx: 0, accruedUsd: 0, lastClaimTime: now } },
-        { new: true }
-    );
-    if (!updated) return res.status(409).json({ success: false, message: "Please try again." });
-
-    res.json({
-        success: true,
-        balance: updated.balance,
-        lastClaimTime: updated.lastClaimTime,
-        claimedTrx: trxAmount,
-        trxPrice: price
-    });
-});
-
-// ================== DEPOSIT (coin-wise exact live amount) ==================
-app.post('/api/deposit', requireTg, async (req, res) => {
-    const userId = req.tgId;
-    const { amount, usdtAmount, coin, txHash } = req.body;
-    if (!txHash) {
-        return res.status(400).json({ success: false, message: "Invalid deposit data." });
-    }
-
-    const cleanTxHash = String(txHash).trim();
-    if (cleanTxHash.length < 6 || cleanTxHash.length > 200) {
-        return res.status(400).json({ success: false, message: "Invalid TxHash." });
-    }
-
-    const existingPending = await PendingRequest.findOne({ txHash: cleanTxHash });
-    if (existingPending) {
-        return res.status(400).json({
-            success: false,
-            message: "This TxHash has already been submitted and is currently pending!"
-        });
-    }
-
-    const existingUserHash = await User.findOne({ "deposits.txHash": cleanTxHash });
-    if (existingUserHash) {
-        return res.status(400).json({
-            success: false,
-            message: "This TxHash has already been used! Please provide a new transaction hash."
-        });
-    }
-
-    let u = await User.findOne({ id: userId });
-    if (u && u.isBanned) return res.status(403).json({ success: false, isBanned: true, message: "Your account is banned." });
-    if (!u) u = new User({ id: userId, username: req.tgName });
-
-    if (req.tgName && req.tgName !== 'User') {
-        u.username = req.tgName;
-    }
-
-    const coinRaw = String(coin || 'TRX (TRC-20)').slice(0, 60);
-    const sym = parseCoinSymbol(coinRaw);
-    let exactUsdtVal = Number(usdtAmount) > 0 ? Number(usdtAmount) : 1;
-    if (exactUsdtVal < 1 || exactUsdtVal > 10000) {
-        return res.status(400).json({ success: false, message: "Deposit amount must be between 1 and 10000." });
-    }
-
-    const price = await getCoinPriceUsd(sym);
-    if (!(price > 0)) {
-        return res.status(503).json({ success: false, message: `Live price for ${sym} is unavailable right now. Please try again.` });
-    }
-
-    // exact amount of the chosen coin for this USDT value
-    const liveAmount = roundCoin(exactUsdtVal / price, sym);
-    // if the app already showed the user an amount (within 15% of live), keep that exact number; otherwise use live
-    const clientAmount = parseFloat(String(amount || '').replace(/,/g, ''));
-    const coinAmount = (clientAmount > 0 && Math.abs(clientAmount - liveAmount) / liveAmount <= 0.15)
-        ? roundCoin(clientAmount, sym)
-        : liveAmount;
-    const amountStr = `${fmtCoin(coinAmount, sym)} ${sym}`;
-
-    const reqId = 'dep_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6);
-
-    u.deposits.unshift({
-        id: reqId,
-        amount: amountStr,
-        coinAmount: coinAmount,
-        coinSymbol: sym,
-        usdtAmount: exactUsdtVal,
-        coin: coinRaw,
-        txHash: cleanTxHash,
-        status: 'PENDING',
-        date: new Date().toLocaleDateString('en-US'),
-        ts: Date.now()
-    });
-    u.markModified('deposits');
-    await u.save();
-
-    const reqDoc = await PendingRequest.create({
-        reqId,
-        type: 'deposit',
-        userId,
-        username: u.username,
-        amount: amountStr,
-        usdtAmount: exactUsdtVal,
-        coin: coinRaw,
-        coinSymbol: sym,
-        coinAmount: coinAmount,
-        price: price,
-        usdValue: exactUsdtVal,
-        txHash: cleanTxHash,
-        status: 'PENDING'
-    });
-
-    await sendRequestToAdmin(reqDoc);
-
-    res.json({ success: true, message: "Deposit request submitted successfully", amount: amountStr, coinAmount, coinSymbol: sym });
-});
-
-// ================== WITHDRAW (coin-wise exact live amount) ==================
-// Body: { address, coin: "LTC (Litecoin)", trxAmount (TRX to deduct)  OR  amount (in chosen coin) }
-app.post('/api/withdraw', requireTg, async (req, res) => {
-    const userId = req.tgId;
-    const { amount, address, trxAmount, coin } = req.body;
-    if (!address || String(address).trim().length < 10 || String(address).trim().length > 120) {
-        return res.status(400).json({ success: false, message: "Invalid withdrawal data" });
-    }
-    const cleanAddress = String(address).trim();
-
-    const coinRaw = String(coin || 'TRX (TRC-20)').slice(0, 60);
-    const sym = parseCoinSymbol(coinRaw);
-
-    const trxPrice = await getTrxPrice();
-    const coinPrice = await getCoinPriceUsd(sym);
-    if (!(coinPrice > 0)) {
-        return res.status(503).json({ success: false, message: `Live price for ${sym} is unavailable right now. Please try again.` });
-    }
-
-    // work out how much TRX balance to deduct
-    let trxAmt;
-    if (parseFloat(trxAmount) > 0) {
-        trxAmt = parseFloat(trxAmount);
-    } else {
-        const typed = parseFloat(amount);
-        if (!(typed > 0)) return res.status(400).json({ success: false, message: "Invalid withdrawal amount" });
-        trxAmt = sym === 'TRX' ? typed : (typed * coinPrice) / trxPrice;   // amount typed in chosen coin
-    }
-    trxAmt = Number(trxAmt.toFixed(8));
-    if (!(trxAmt > 0)) return res.status(400).json({ success: false, message: "Invalid withdrawal amount" });
-    if (trxAmt < MIN_WITHDRAW_TRX) {
-        return res.status(400).json({ success: false, message: `Minimum withdrawal is ${MIN_WITHDRAW_TRX} TRX` });
-    }
-
-    const usdValue = trxAmt * trxPrice;
-    const coinAmount = sym === 'TRX' ? roundCoin(trxAmt, 'TRX') : roundCoin(usdValue / coinPrice, sym);
-    const amountStr = `${fmtCoin(coinAmount, sym)} ${sym}`;
-
-    let u = await User.findOne({ id: userId });
-    if (!u || u.isBanned) {
-        return res.status(403).json({ success: false, message: "Account restricted or banned" });
-    }
-
-    const existingPending = await PendingRequest.findOne({ userId: userId, type: 'withdraw', status: 'PENDING' });
-    if (existingPending) {
-        return res.status(400).json({
-            success: false,
-            message: "You already have a pending withdrawal request. Please wait until it is processed!"
-        });
-    }
-
-    const reqId = 'wd_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6);
-    const entry = {
-        id: reqId,
-        amount: trxAmt,              // TRX deducted (kept for app compatibility)
-        coin: coinRaw,
-        coinSymbol: sym,
-        coinAmount: coinAmount,      // exact amount admin will pay in chosen coin
-        usdValue: usdValue,
-        address: cleanAddress,
-        status: 'PENDING',
-        date: new Date().toLocaleDateString('en-US'),
-        ts: Date.now()
-    };
-
-    // atomic: deduct balance only if enough balance, and add history in the same step
-    const setFields = {};
-    if (req.tgName && req.tgName !== 'User') setFields.username = req.tgName;
-    const updateDoc = {
-        $inc: { balance: -trxAmt },
-        $push: { withdrawals: { $each: [entry], $position: 0 } }
-    };
-    if (Object.keys(setFields).length) updateDoc.$set = setFields;
-
-    const updated = await User.findOneAndUpdate(
-        { id: userId, isBanned: { $ne: true }, balance: { $gte: trxAmt } },
-        updateDoc,
-        { new: true }
-    );
-    if (!updated) {
-        return res.status(400).json({ success: false, message: "Insufficient balance for withdrawal!" });
-    }
-
-    let reqDoc;
-    try {
-        reqDoc = await PendingRequest.create({
-            reqId,
-            type: 'withdraw',
-            userId,
-            username: updated.username,
-            amount: amountStr,
-            coin: coinRaw,
-            coinSymbol: sym,
-            coinAmount: coinAmount,
-            trxAmount: trxAmt,
-            usdValue: usdValue,
-            price: coinPrice,
-            address: cleanAddress,
-            status: 'PENDING'
-        });
-    } catch (err) {
-        console.log("Pending withdraw create error:", err);
-        await User.updateOne({ id: userId }, { $inc: { balance: trxAmt }, $pull: { withdrawals: { id: reqId } } });
-        return res.status(500).json({ success: false, message: "Could not create request. Try again." });
-    }
-
-    await sendRequestToAdmin(reqDoc);
-
-    res.json({
-        success: true,
-        message: "Withdrawal request submitted successfully",
-        newBalance: updated.balance,
-        amount: amountStr,
-        coinAmount,
-        coinSymbol: sym
-    });
-});
-
-let botUsernameCache = null;
-app.get('/api/bot-info', async (req, res) => {
-    try {
-        if (!botUsernameCache) {
-            const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getMe`);
-            const d = await r.json();
-            if (d && d.ok && d.result && d.result.username) botUsernameCache = d.result.username;
-        }
-        res.json({ success: !!botUsernameCache, username: botUsernameCache });
-    } catch (e) {
-        res.json({ success: false, username: null });
-    }
-});
-
+// ---------- START ----------
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {
     console.log(`Server running on port ${PORT}`);
-    const RENDER_URL = process.env.RENDER_EXTERNAL_URL;
-    if (RENDER_URL && BOT_TOKEN) {
-        try {
-            await tgCall('setWebhook', {
-                url: `${RENDER_URL}/api/webhook/${BOT_TOKEN}`,
-                allowed_updates: ['message', 'callback_query']
-            });
-            console.log("Telegram Webhook Set Successfully!");
-        } catch (e) {
-            console.log("Failed to set webhook:", e);
-        }
+    if (PUBLIC_URL.startsWith('https://')) {
+        const r = await tg('setWebhook', {
+            url: `${PUBLIC_URL}/api/webhook`,
+            secret_token: WEBHOOK_SECRET,
+            allowed_updates: ['message', 'callback_query']
+        });
+        console.log(r.ok ? '✅ Telegram webhook set' : '❌ Webhook failed', r.description || '');
+        // KEEP-ALIVE: Render free server 15 min idle par so jata hai.
+        setInterval(() => {
+            fetch(PUBLIC_URL + '/health', { signal: AbortSignal.timeout(10000) }).catch(() => {});
+        }, 10 * 60 * 1000).unref();
+    } else {
+        console.log('⚠️ PUBLIC_URL (https) not set - webhook not configured.');
     }
 });
